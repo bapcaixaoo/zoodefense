@@ -11,7 +11,7 @@ import {
   TOWER_DEFS,
   TOWER_ORDER,
 } from '@zoo/shared';
-import { audioManager } from '../engine/AudioManager';
+import { audioManager, type BgmTrackMode } from '../engine/AudioManager';
 import { wsClient } from '../net/WsClient';
 import { useGameStore } from '../store/gameStore';
 
@@ -160,6 +160,7 @@ export function SettingsModal() {
   const setBgm = useGameStore((s) => s.setBgm);
   const setGraphics = useGameStore((s) => s.setGraphics);
   const cancelMode = useGameStore((s) => s.cancelMode);
+  const [bgmTrack, setBgmTrack] = useState<BgmTrackMode>(() => audioManager.getBgmTrack());
 
   if (!show) return null;
   return (
@@ -210,6 +211,23 @@ export function SettingsModal() {
             }}
             className="w-full accent-amber-400"
           />
+          <div className="mt-2 flex items-center justify-between gap-2">
+            <span className="text-slate-300">Nhạc nền:</span>
+            <select
+              value={bgmTrack}
+              onChange={(e) => {
+                const mode = e.target.value as BgmTrackMode;
+                setBgmTrack(mode);
+                audioManager.setBgmTrack(mode);
+              }}
+              className="rounded-lg bg-slate-900 border border-slate-600 px-2 py-1 text-[11px] text-white focus:outline-none focus:border-amber-400 cursor-pointer"
+            >
+              <option value="auto">Tự động (Theo Wave &amp; Boss)</option>
+              <option value="jungle">Rừng Rậm Vui Nhộn</option>
+              <option value="heroic">Hùng Tráng</option>
+              <option value="boss">Nhạc Boss</option>
+            </select>
+          </div>
         </div>
 
         <label className="flex items-center justify-between cursor-pointer">

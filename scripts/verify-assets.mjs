@@ -116,7 +116,7 @@ const coreMB = coreBytes / (1024 * 1024);
 const sfxRawMB = sfxRawBytes / (1024 * 1024);
 const totalMB = (coreBytes + sfxRawBytes) / (1024 * 1024);
 console.log(
-  `Assets: ${assetFiles.length} files (${glbCount} GLBs), core ${coreMB.toFixed(2)} MB (< 6.00 MB), sfx_raw ${sfxRawMB.toFixed(2)} MB, total ${totalMB.toFixed(2)} MB (< 24.00 MB)`,
+  `Assets: ${assetFiles.length} files (${glbCount} GLBs), core ${coreMB.toFixed(2)} MB (< 6.00 MB), sfx_raw ${sfxRawMB.toFixed(2)} MB, total ${totalMB.toFixed(2)} MB (< 36.00 MB)`,
 );
 console.log(`Checked ${checkedRefs.size} static /assets/... references in source.`);
 
@@ -136,8 +136,8 @@ if (coreMB >= 6.0) {
   console.error(`CORE ASSET SIZE EXCEEDS 6 MB: ${coreMB.toFixed(2)} MB`);
   process.exit(1);
 }
-if (totalMB >= 24.0) {
-  console.error(`TOTAL ASSET SIZE EXCEEDS 24 MB: ${totalMB.toFixed(2)} MB`);
+if (totalMB >= 36.0) {
+  console.error(`TOTAL ASSET SIZE EXCEEDS 36 MB: ${totalMB.toFixed(2)} MB`);
   process.exit(1);
 }
 console.log('ASSET AUDIT PASSED.');

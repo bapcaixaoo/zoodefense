@@ -99,6 +99,24 @@ const LS_SFX_VOL = 'zoo_sfx_vol';
 const LS_SFX_MUTED = 'zoo_sfx_muted';
 const LS_BGM_VOL = 'zoo_bgm_vol';
 const LS_BGM_MUTED = 'zoo_bgm_muted';
+const LS_BGM_TRACK = 'zoo_bgm_track';
+
+export type BgmTrackId = 'jungle' | 'heroic' | 'boss';
+export type BgmTrackMode = 'auto' | BgmTrackId;
+
+const BGM_URLS: Record<BgmTrackId, string> = {
+  jungle: '/assets/audio/sfx_raw/bgm_loop_Tribal_Jungle_Groove_1.wav',
+  heroic: '/assets/audio/sfx_raw/bgm_loop_Heroic_Orchestral_1.wav',
+  boss: '/assets/audio/sfx_raw/zd_bgm_boss_loop.wav',
+};
+
+function readTrackMode(): BgmTrackMode {
+  try {
+    const v = localStorage.getItem(LS_BGM_TRACK);
+    if (v === 'jungle' || v === 'heroic' || v === 'boss' || v === 'auto') return v;
+  } catch {}
+  return 'auto';
+}
 
 function readNum(key: string, fallback: number): number {
   try {
@@ -137,10 +155,12 @@ export class AudioManager {
 
   private unlocked = false;
   private preloaded = false;
+  private bgmTrackMode: BgmTrackMode = readTrackMode();
+  private bgmWave = 1;
   private bossBgmMode = false;
+  private currentBgmId: BgmTrackId | null = null;
   private currentBgmSrc: AudioBufferSourceNode | null = null;
-  private normalBgmTimer: ReturnType<typeof setInterval> | null = null;
-  private normalBgmStep = 0;
+  private loadingBgm = new Set<BgmTrackId>();
   private duckFactor = 1.0;
   private duckTimer: ReturnType<typeof setTimeout> | null = null;
 
@@ -150,7 +170,20 @@ export class AudioManager {
       sfxMuted: this.sfxMuted,
       bgmVolume: this.bgmVolume,
       bgmMuted: this.bgmMuted,
+      bgmTrack: this.bgmTrackMode,
     };
+  }
+
+  public getBgmTrack(): BgmTrackMode {
+    return this.bgmTrackMode;
+  }
+
+  public setBgmTrack(mode: BgmTrackMode): void {
+    this.bgmTrackMode = mode;
+    try {
+      localStorage.setItem(LS_BGM_TRACK, mode);
+    } catch {}
+    this.syncBgmLoop();
   }
 
   public unlock(): void {
@@ -207,9 +240,31 @@ export class AudioManager {
     await Promise.all(
       rawFiles.map((file) => this.fetchDecode(`/assets/audio/sfx_raw/${file}`, `raw:${file}`)),
     );
-    // 3. Preload boss BGM loop last (larger file)
-    await this.fetchDecode('/assets/audio/sfx_raw/zd_bgm_boss_loop.wav', 'bgm:boss');
-    if (this.bossBgmMode) this.syncBgmLoop();
+    // 3. Kick off active BGM track load right away; preload remaining BGM in background
+    const active = this.resolveTargetBgmId();
+    await this.ensureBgmLoaded(active);
+    this.syncBgmLoop();
+    for (const id of ['jungle', 'heroic', 'boss'] as const) {
+      if (id !== active) void this.ensureBgmLoaded(id);
+    }
+  }
+
+  private resolveTargetBgmId(): BgmTrackId {
+    if (this.bgmTrackMode !== 'auto') return this.bgmTrackMode;
+    if (this.bossBgmMode) return 'boss';
+    if (this.bgmWave >= 11) return 'heroic';
+    return 'jungle';
+  }
+
+  private async ensureBgmLoaded(id: BgmTrackId): Promise<void> {
+    const key = `bgm:${id}`;
+    if (!this.ctx || this.buffers.has(key) || this.loadingBgm.has(id)) return;
+    this.loadingBgm.add(id);
+    await this.fetchDecode(BGM_URLS[id], key);
+    this.loadingBgm.delete(id);
+    if (this.resolveTargetBgmId() === id) {
+      this.syncBgmLoop();
+    }
   }
 
   private applyGainNodes(): void {
@@ -265,10 +320,16 @@ export class AudioManager {
     }, durationMs);
   }
 
-  public setBossMusic(active: boolean): void {
-    if (this.bossBgmMode === active) return;
-    this.bossBgmMode = active;
+  public setBgmContext(wave: number, hasBoss: boolean): void {
+    const w = Math.max(1, wave);
+    if (this.bgmWave === w && this.bossBgmMode === hasBoss) return;
+    this.bgmWave = w;
+    this.bossBgmMode = hasBoss;
     this.syncBgmLoop();
+  }
+
+  public setBossMusic(active: boolean): void {
+    this.setBgmContext(this.bgmWave, active);
   }
 
   public stopBgm(): void {
@@ -276,12 +337,10 @@ export class AudioManager {
       try {
         this.currentBgmSrc.stop();
       } catch {}
+      this.currentBgmSrc.disconnect();
       this.currentBgmSrc = null;
     }
-    if (this.normalBgmTimer) {
-      clearInterval(this.normalBgmTimer);
-      this.normalBgmTimer = null;
-    }
+    this.currentBgmId = null;
   }
 
   private syncBgmLoop(): void {
@@ -289,68 +348,40 @@ export class AudioManager {
       this.stopBgm();
       return;
     }
+    if (!this.bgmGainNode) return;
 
-    if (this.bossBgmMode) {
-      const bossBuf = this.buffers.get('bgm:boss');
-      if (bossBuf && this.bgmGainNode) {
-        if (this.normalBgmTimer) {
-          clearInterval(this.normalBgmTimer);
-          this.normalBgmTimer = null;
-        }
-        if (!this.currentBgmSrc) {
-          const src = this.ctx.createBufferSource();
-          src.buffer = bossBuf;
-          src.loop = true;
-          src.connect(this.bgmGainNode);
-          src.start();
-          this.currentBgmSrc = src;
-        }
-        return;
-      }
-    } else if (this.currentBgmSrc) {
+    const targetId = this.resolveTargetBgmId();
+    if (this.currentBgmId === targetId && this.currentBgmSrc) {
+      return;
+    }
+
+    const buf = this.buffers.get(`bgm:${targetId}`);
+    if (!buf) {
+      void this.ensureBgmLoaded(targetId);
+      return;
+    }
+
+    // Smooth quick fade on track switch + seamless gapless AudioBufferSourceNode loop
+    const now = this.ctx.currentTime;
+    if (this.currentBgmSrc) {
       try {
         this.currentBgmSrc.stop();
       } catch {}
+      this.currentBgmSrc.disconnect();
       this.currentBgmSrc = null;
     }
 
-    // Lightweight cheerful park adventure BGM loop using WebAudio oscillators
-    if (!this.normalBgmTimer && this.bgmGainNode) {
-      const melody = [261.63, 329.63, 392.0, 523.25, 392.0, 329.63, 293.66, 392.0];
-      const bass = [130.81, 130.81, 164.81, 164.81, 174.61, 174.61, 196.0, 196.0];
-      this.normalBgmTimer = setInterval(() => {
-        if (!this.ctx || !this.bgmGainNode || this.ctx.state !== 'running' || this.bgmMuted) return;
-        const now = this.ctx.currentTime;
-        const idx = this.normalBgmStep % melody.length;
-        this.normalBgmStep++;
-
-        const osc = this.ctx.createOscillator();
-        const g = this.ctx.createGain();
-        osc.type = 'triangle';
-        osc.frequency.value = this.bossBgmMode ? melody[idx] * 0.89 : melody[idx];
-        g.gain.setValueAtTime(0.001, now);
-        g.gain.linearRampToValueAtTime(0.11, now + 0.04);
-        g.gain.exponentialRampToValueAtTime(0.001, now + 0.42);
-        osc.connect(g);
-        g.connect(this.bgmGainNode);
-        osc.start(now);
-        osc.stop(now + 0.45);
-
-        if (idx % 2 === 0) {
-          const bOsc = this.ctx.createOscillator();
-          const bG = this.ctx.createGain();
-          bOsc.type = 'sine';
-          bOsc.frequency.value = this.bossBgmMode ? bass[idx] * 0.75 : bass[idx];
-          bG.gain.setValueAtTime(0.001, now);
-          bG.gain.linearRampToValueAtTime(0.16, now + 0.03);
-          bG.gain.exponentialRampToValueAtTime(0.001, now + 0.75);
-          bOsc.connect(bG);
-          bG.connect(this.bgmGainNode);
-          bOsc.start(now);
-          bOsc.stop(now + 0.78);
-        }
-      }, 480);
-    }
+    const src = this.ctx.createBufferSource();
+    src.buffer = buf;
+    src.loop = true;
+    src.connect(this.bgmGainNode);
+    const targetGain = this.bgmMuted ? 0 : this.bgmVolume * this.duckFactor;
+    this.bgmGainNode.gain.cancelScheduledValues(now);
+    this.bgmGainNode.gain.setValueAtTime(Math.max(0.0001, targetGain * 0.15), now);
+    this.bgmGainNode.gain.linearRampToValueAtTime(targetGain, now + 0.18);
+    src.start();
+    this.currentBgmSrc = src;
+    this.currentBgmId = targetId;
   }
 
   public playSfx(eventName: string, gainScale = 1.0): void {

@@ -70,7 +70,7 @@ class WsClient {
     this.intentionalClose = true;
     this.currentRoomId = '';
     this.lastBossId = null;
-    audioManager.setBossMusic(false);
+    audioManager.setBgmContext(1, false);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -113,7 +113,7 @@ class WsClient {
           msg.gateShields,
           hasBoss,
         );
-        audioManager.setBossMusic(hasBoss);
+        audioManager.setBgmContext(msg.wave, hasBoss);
 
         // Trigger dramatic 2.2s Boss Entrance banner when a new Boss steps onto the map
         if (msg.boss && msg.boss.id !== this.lastBossId) {
