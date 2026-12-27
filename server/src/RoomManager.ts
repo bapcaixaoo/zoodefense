@@ -229,6 +229,18 @@ export class RoomManager {
       case 'tower_sell':
         err = sim.sellTower(slot, msg.slotIdx);
         break;
+      case 'upgrade_tech':
+        err = sim.upgradeTech(slot, msg.branch);
+        break;
+      case 'gate_repair':
+        err = sim.repairGate(slot);
+        break;
+      case 'gate_buy_shield':
+        err = sim.buyGateShield(slot);
+        break;
+      case 'continue_endless':
+        err = sim.continueEndless();
+        break;
       case 'set_rally':
         err = sim.setRally(slot, msg.slotIdx, msg.gx, msg.gz);
         break;

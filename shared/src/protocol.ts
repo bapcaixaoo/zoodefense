@@ -1,5 +1,7 @@
 import type { SynergyLink } from './damageMath.js';
-import type { TargetMode, TowerLevel, TowerType } from './defs/towers.js';
+import type { TechBranch, PlayerTechState } from './defs/tech.js';
+import type { TargetMode, TowerLevel, TowerType, UpgradeTarget } from './defs/towers.js';
+import type { BountyKind } from './defs/waves.js';
 
 // Status bitmask flags for compact EnemyTuple
 export const STATUS_SLOW = 1 << 0;
@@ -40,8 +42,8 @@ export type MeleeTuple = [
   number,
 ];
 
-// [id, gx100, gz100, radius10, kind(0=honey,1=spicy,2=cake), timeLeft10]
-export type PuddleTuple = [number, number, number, number, 0 | 1 | 2, number];
+// [id, gx100, gz100, radius10, kind(0=honey,1=spicy,2=cake,3=scorch), timeLeft10]
+export type PuddleTuple = [number, number, number, number, 0 | 1 | 2 | 3, number];
 
 // [slotIdx, reason(0=net,1=freeze,2=smoke), timeLeft10]
 export type TowerLockTuple = [number, 0 | 1 | 2, number];
@@ -58,6 +60,11 @@ export interface PlayerInfo {
   gold: number;
   ultCd1: number; // carrot_rain for P1, unicorn_storm for P2 (in Solo P1 uses both)
   ultCd2: number; // only used in Solo for P1's second ultimate
+  tech: PlayerTechState;
+  totalDmg: number;
+  kills: number;
+  goldSpent: number;
+  goldSent: number;
 }
 
 export interface TowerNetState {
@@ -65,6 +72,7 @@ export interface TowerNetState {
   owner: 1 | 2;
   type: TowerType;
   level: TowerLevel;
+  overclock: number;
   invested: number;
   totalDmg: number;
   targetMode: TargetMode;
@@ -96,6 +104,27 @@ export interface SyncWindowState {
   timeLeft: number;
 }
 
+export interface WaveBountyState {
+  wave: number;
+  kind: BountyKind;
+  title: string;
+  desc: string;
+  rewardPerPlayer: number;
+  status: 'active' | 'passed' | 'failed';
+  elapsedSec?: number;
+  timeLimitSec?: number;
+}
+
+export interface MatchSummaryPlayer {
+  slot: 1 | 2;
+  name: string;
+  totalDmg: number;
+  kills: number;
+  goldSpent: number;
+  goldSent: number;
+  titles: string[];
+}
+
 export interface VfxEventItem {
   k:
     | 'proj'
@@ -108,7 +137,14 @@ export interface VfxEventItem {
     | 'sync_ult'
     | 'heal'
     | 'ping'
-    | 'levelup';
+    | 'levelup'
+    | 'sfx'
+    | 'bolt_sky'
+    | 'scorch'
+    | 'gate_shield'
+    | 'overclock'
+    | 'tower_fire'
+    | 'bounty';
   x?: number;
   z?: number;
   x2?: number;
@@ -118,6 +154,7 @@ export interface VfxEventItem {
   sub?: string;
   color?: number;
   r?: number;
+  slotIdx?: number;
 }
 
 export type ClientMessage =
@@ -127,8 +164,12 @@ export type ClientMessage =
   | { type: 'ready_wave' }
   | { type: 'set_speed'; speed: 1 | 2 }
   | { type: 'tower_build'; slotIdx: number; towerType: TowerType }
-  | { type: 'tower_upgrade'; slotIdx: number; targetLevel: '2' | '3A' | '3B' }
+  | { type: 'tower_upgrade'; slotIdx: number; targetLevel: UpgradeTarget }
   | { type: 'tower_sell'; slotIdx: number }
+  | { type: 'upgrade_tech'; branch: TechBranch }
+  | { type: 'gate_repair' }
+  | { type: 'gate_buy_shield' }
+  | { type: 'continue_endless' }
   | { type: 'set_rally'; slotIdx: number; gx: number; gz: number }
   | { type: 'set_target_mode'; slotIdx: number; mode: TargetMode }
   | { type: 'send_gold'; amount: 50 | 100 }
@@ -157,6 +198,11 @@ export type ServerMessage =
       speed: 1 | 2;
       gateHp: number;
       maxGateHp: number;
+      gateShields: number;
+      maxGateShields: number;
+      gateRepairCount: number;
+      endlessMode: boolean;
+      bounty: WaveBountyState | null;
       players: PlayerInfo[];
       enemies: EnemyTuple[];
       melee: MeleeTuple[];
@@ -205,6 +251,9 @@ export type ServerMessage =
       gateHp: number;
       totalKills: number;
       durationSec: number;
+      syncUlts: number;
+      endlessMode: boolean;
+      mvp: MatchSummaryPlayer[];
     }
   | {
       type: 'error_msg';

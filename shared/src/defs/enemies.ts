@@ -196,19 +196,19 @@ export const ENEMY_DEFS: readonly EnemyDef[] = [
     model: 'character-raider.glb',
     isBoss: true,
     bossNum: 2,
-    scale: 3.0,
+    scale: 3.2,
     introWave: 10,
-    baseHp: 6500,
-    armor: 30,
-    mr: 80,
+    baseHp: 9400,
+    armor: 45,
+    mr: 90,
     speed: 0.95,
     meleeDmg: 95,
     meleeAps: 0.9,
     gold: 0,
     gateDmg: 10,
     bossRewardPerPlayer: 260,
-    magicShieldBase: 1600,
-    roleTip: '70% & 35% HP bật Khiên Phép 1600 (-80% STPT, +150% STVL). Lưới khóa tháp mỗi 12s.',
+    magicShieldBase: 2200,
+    roleTip: '70% & 35% HP bật Khiên Phép 2200 (-80% STPT, +150% STVL). Lưới khóa tháp mỗi 12s.',
   },
   {
     typeIdx: 10,
@@ -217,20 +217,20 @@ export const ENEMY_DEFS: readonly EnemyDef[] = [
     model: 'train-locomotive.glb',
     isBoss: true,
     bossNum: 3,
-    scale: 2.6,
+    scale: 4.6,
     introWave: 15,
-    baseHp: 13500,
-    armor: 90,
-    mr: 70,
+    baseHp: 28000,
+    armor: 110,
+    mr: 90,
     speed: 0.8,
-    meleeDmg: 130,
+    meleeDmg: 135,
     meleeAps: 0.75,
     gold: 0,
     gateDmg: 10,
-    bossRewardPerPlayer: 380,
-    physShieldBase: 2800,
-    magicShieldBase: 2800,
-    roleTip: '75% HP Khiên Giáp, 35% HP Khiên Phép. Train Ram mỗi 14s + khói mù giảm tầm.',
+    bossRewardPerPlayer: 450,
+    physShieldBase: 5000,
+    magicShieldBase: 5000,
+    roleTip: '75% HP Khiên Giáp, 35% HP Khiên Phép (5000). Train Ram mỗi 14s + khói mù giảm tầm.',
   },
   {
     typeIdx: 11,
@@ -239,20 +239,20 @@ export const ENEMY_DEFS: readonly EnemyDef[] = [
     model: 'character-robot.glb',
     isBoss: true,
     bossNum: 4,
-    scale: 3.5,
+    scale: 3.6,
     introWave: 20,
-    baseHp: 26000,
-    armor: 100,
-    mr: 100,
+    baseHp: 92000,
+    armor: 130,
+    mr: 130,
     speed: 0.72,
-    meleeDmg: 170,
+    meleeDmg: 185,
     meleeAps: 0.8,
     gold: 0,
     gateDmg: 10,
-    bossRewardPerPlayer: 0,
-    physShieldBase: 2600,
-    magicShieldBase: 2600,
-    roleTip: '70% & 30% HP bật Khiên Song Hệ. Drone đóng băng 2 tháp. Phá nhanh bằng Sync Ultimate!',
+    bossRewardPerPlayer: 500,
+    physShieldBase: 8500,
+    magicShieldBase: 8500,
+    roleTip: '70% & 30% HP bật Khiên Song Hệ (8500). Drone đóng băng 2 tháp. Phá nhanh bằng Sync Ultimate!',
   },
 ];
 
@@ -264,10 +264,13 @@ export function getScaledEnemyMaxHp(typeIdx: number, wave: number, isSolo: boole
   const def = ENEMY_DEFS[typeIdx] ?? ENEMY_DEFS[0];
   const soloMult = isSolo ? 0.75 : 1.0;
   if (def.isBoss) {
-    return Math.round(def.baseHp * soloMult);
+    const endlessMult = wave > 20 ? 1 + (0.28 * (wave - 20)) / 5 : 1.0;
+    return Math.round(def.baseHp * soloMult * endlessMult);
   }
   const waveSteps = Math.max(0, wave - def.introWave);
-  const scaled = def.baseHp * (1 + 0.07 * waveSteps) * soloMult;
+  const lateSteps = Math.max(0, wave - 10);
+  const lateMult = lateSteps > 0 ? 1 + 0.065 * lateSteps + 0.008 * lateSteps * lateSteps : 1.0;
+  const scaled = def.baseHp * (1 + 0.07 * waveSteps) * lateMult * soloMult;
   return Math.round(scaled);
 }
 

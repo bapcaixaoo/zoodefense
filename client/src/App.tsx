@@ -1,4 +1,6 @@
 import { useEffect, useRef } from 'react';
+import { TOWER_DEFS, TOWER_ORDER, getTowerTier } from '@zoo/shared';
+import { audioManager } from './engine/AudioManager';
 import { GameEngine } from './engine/GameEngine';
 import { wsClient } from './net/WsClient';
 import { useGameStore } from './store/gameStore';
@@ -6,6 +8,7 @@ import { BossBar } from './ui/BossBar';
 import { BottomHud } from './ui/BottomHud';
 import { LobbyScreen } from './ui/LobbyScreen';
 import { ChatModal, EncyclopediaModal, EndGameModal, SettingsModal } from './ui/Modals';
+import { TechGatePanel } from './ui/TechGatePanel';
 import { TopHud } from './ui/TopHud';
 import { TowerPanel } from './ui/TowerPanel';
 
@@ -15,24 +18,34 @@ export default function App() {
 
   const phase = useGameStore((s) => s.phase);
   const selectedSlot = useGameStore((s) => s.selectedSlot);
+  const hoveredSlot = useGameStore((s) => s.hoveredSlot);
   const pendingBuildType = useGameStore((s) => s.pendingBuildType);
   const mode = useGameStore((s) => s.mode);
   const ultraLight = useGameStore((s) => s.ultraLight);
   const toasts = useGameStore((s) => s.toasts);
   const towers = useGameStore((s) => s.towers);
+  const players = useGameStore((s) => s.players);
+  const you = useGameStore((s) => s.you);
+  const isSolo = useGameStore((s) => s.isSolo);
 
-  // Initialize pure Three.js engine once on mount
   useEffect(() => {
     if (!containerRef.current) return;
     const store = useGameStore.getState();
     const engine = new GameEngine(
       containerRef.current,
       {
-        onClickSlot: (slotIdx) => {
+        onClickSlot: (slotIdx, shiftKey) => {
           const st = useGameStore.getState();
           if (st.mode === 'build' && st.pendingBuildType) {
-            wsClient.send({ type: 'tower_build', slotIdx, towerType: st.pendingBuildType });
-            st.selectSlot(slotIdx);
+            const occupied = st.towers.some((t) => t.slotIdx === slotIdx);
+            if (!occupied) {
+              wsClient.send({ type: 'tower_build', slotIdx, towerType: st.pendingBuildType });
+              if (!shiftKey) {
+                st.selectSlot(slotIdx);
+              }
+            } else {
+              st.selectSlot(slotIdx);
+            }
           } else {
             st.selectSlot(slotIdx);
           }
@@ -56,6 +69,17 @@ export default function App() {
             st.selectSlot(null);
           }
         },
+        onRightClick: () => {
+          const st = useGameStore.getState();
+          if (st.mode !== 'idle') {
+            st.cancelMode();
+          } else if (st.selectedSlot !== null) {
+            st.selectSlot(null);
+          }
+        },
+        onHoverSlot: (slotIdx) => {
+          useGameStore.getState().setHoveredSlot(slotIdx);
+        },
       },
       store.antialias,
       store.ultraLight,
@@ -70,30 +94,38 @@ export default function App() {
     };
   }, []);
 
-  // Update ultra-light pixelRatio dynamically
   useEffect(() => {
     engineRef.current?.setUltraLight(ultraLight);
   }, [ultraLight]);
 
-  // Update range preview & rally road highlights
+  // Ghost Preview 3D + Potential Synergy Beams + Selected Tower Range Circle
   useEffect(() => {
     const engine = engineRef.current;
     if (!engine) return;
-    if (selectedSlot !== null) {
-      const existing = towers.find((t) => t.slotIdx === selectedSlot);
-      if (existing) {
-        engine.setRangePreview(selectedSlot, existing.type, existing.level);
-      } else if (mode === 'build' && pendingBuildType) {
-        engine.setRangePreview(selectedSlot, pendingBuildType, '1');
-      } else {
+    const myGold = players[you - 1]?.gold ?? 0;
+
+    if (mode === 'build' && pendingBuildType) {
+      const affordable = myGold >= TOWER_DEFS[pendingBuildType].cost;
+      engine.setBuildGhost(hoveredSlot, pendingBuildType, affordable, towers, you, isSolo);
+      if (hoveredSlot === null) {
         engine.setRangePreview(null);
       }
     } else {
-      engine.setRangePreview(null);
+      engine.setBuildGhost(null, null, true, towers, you, isSolo);
+      if (selectedSlot !== null) {
+        const existing = towers.find((t) => t.slotIdx === selectedSlot);
+        if (existing) {
+          engine.setRangePreview(selectedSlot, existing.type, existing.level);
+        } else {
+          engine.setRangePreview(null);
+        }
+      } else {
+        engine.setRangePreview(null);
+      }
     }
 
     engine.setRallyHighlights(mode === 'rally' && selectedSlot !== null ? selectedSlot : null);
-  }, [selectedSlot, mode, pendingBuildType, towers]);
+  }, [selectedSlot, hoveredSlot, mode, pendingBuildType, towers, players, you, isSolo]);
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
@@ -103,7 +135,7 @@ export default function App() {
     }
   };
 
-  // Global keyboard shortcuts matching design.md
+  // Streamlined Laptop Hotkeys (no camera pan/rotate/preset clutter!)
   useEffect(() => {
     const isTyping = (el: EventTarget | null) => {
       if (!(el instanceof HTMLElement)) return false;
@@ -112,58 +144,138 @@ export default function App() {
     };
 
     const onKeyDown = (e: KeyboardEvent) => {
-      if (isTyping(e.target)) return;
-      engineRef.current?.setKey(e.code, true);
-      if (e.repeat) return;
+      if (isTyping(e.target) || e.repeat) return;
+      audioManager.unlock();
 
       const st = useGameStore.getState();
-      if (e.code === 'Digit1') engineRef.current?.setCameraPreset(1);
-      else if (e.code === 'Digit2') engineRef.current?.setCameraPreset(2);
-      else if (e.code === 'Digit3') engineRef.current?.setCameraPreset(3);
-      else if (e.code === 'KeyF') toggleFullscreen();
-      else if (e.code === 'Escape') {
+
+      // Always-available global utilities
+      if (e.code === 'KeyF') {
+        toggleFullscreen();
+        return;
+      }
+      if (e.code === 'KeyM') {
+        const nextMuted = !st.bgmMuted;
+        st.setBgm(st.bgmVolume, nextMuted);
+        audioManager.setBgmMuted(nextMuted);
+        return;
+      }
+      if (e.code === 'Escape') {
         st.cancelMode();
         st.selectSlot(null);
-      } else if (e.code === 'KeyG' && st.phase !== 'lobby' && !st.isSolo) {
-        wsClient.send({ type: 'send_gold', amount: 50 });
-      } else if (e.code === 'KeyR' && st.selectedSlot !== null) {
-        const t = st.towers.find((x) => x.slotIdx === st.selectedSlot);
-        if (t && t.type === 'barracks') st.startRallyMode();
-      } else if (e.code === 'Space' && (st.phase === 'prep' || st.phase === 'wave')) {
+        return;
+      }
+
+      if (st.phase === 'lobby' || st.phase === 'won' || st.phase === 'lost') return;
+
+      // 1-8: Instant tower blueprint pick!
+      if (e.code.startsWith('Digit')) {
+        const num = Number(e.code.slice(5));
+        if (num >= 1 && num <= 8) {
+          const towerType = TOWER_ORDER[num - 1];
+          if (st.mode === 'build' && st.pendingBuildType === towerType) {
+            st.cancelMode();
+          } else {
+            st.startBuildMode(towerType);
+            audioManager.playSfx('click', 0.45);
+          }
+          return;
+        }
+      }
+
+      // T: Toggle Global Tech & Gate Fortification panel
+      if (e.code === 'KeyT') {
+        st.toggleModal('tech');
+        return;
+      }
+
+      // Enter: Call Wave Early / Ready Wave during prep
+      if (e.code === 'Enter' && st.phase === 'prep') {
         e.preventDefault();
-        // If Sync Window is active, instantly cast at sync center!
+        wsClient.send({ type: 'ready_wave' });
+        audioManager.playSfx('wave_horn', 0.7);
+        return;
+      }
+
+      // G: Quick send +50G in Co-op
+      if (e.code === 'KeyG' && !st.isSolo) {
+        wsClient.send({ type: 'send_gold', amount: 50 });
+        return;
+      }
+
+      // Space: Cast Ultimate or instantly trigger Sync Ultimate!
+      if (e.code === 'Space') {
+        e.preventDefault();
         if (st.syncWin) {
           const kind = st.syncWin.ultKind === 'carrot_rain' ? 'unicorn_storm' : 'carrot_rain';
           wsClient.send({ type: 'cast_ultimate', kind, gx: st.syncWin.gx, gz: st.syncWin.gz });
-        } else {
-          const kind = st.isSolo ? 'carrot_rain' : st.you === 1 ? 'carrot_rain' : 'unicorn_storm';
+        } else if (st.isSolo) {
+          const me = st.players[0];
+          const kind = (me?.ultCd1 ?? 0) <= 0 ? 'carrot_rain' : 'unicorn_storm';
           st.startUltMode(kind);
+        } else {
+          st.startUltMode(st.you === 1 ? 'carrot_rain' : 'unicorn_storm');
+        }
+        return;
+      }
+
+      // Selected tower shortcuts: U / Q / E / R / X / Backspace
+      if (st.selectedSlot !== null) {
+        const tower = st.towers.find((t) => t.slotIdx === st.selectedSlot);
+        if (!tower) return;
+        const isOwner = st.isSolo || tower.owner === st.you;
+        if (!isOwner) return;
+
+        if (e.code === 'KeyR' && tower.type === 'barracks') {
+          st.startRallyMode();
+          return;
+        }
+        if (e.code === 'KeyX' || e.code === 'Backspace') {
+          e.preventDefault();
+          wsClient.send({ type: 'tower_sell', slotIdx: tower.slotIdx });
+          st.selectSlot(null);
+          return;
+        }
+        if (e.code === 'KeyU') {
+          const tier = getTowerTier(tower.level);
+          if (tier === 1) {
+            wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: '2' });
+          } else if (tier === 2) {
+            st.pushToast('Chọn nhánh: nhấn [Q] nhánh 3A hoặc [E] nhánh 3B!', 'info');
+          } else if (tier === 3) {
+            const br = tower.level.endsWith('A') ? '4A' : '4B';
+            wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: br });
+          } else if (tier === 4) {
+            const br = tower.level.endsWith('A') ? '5A' : '5B';
+            wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: br });
+          } else if (tier === 5) {
+            wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: 'overclock' });
+          }
+          return;
+        }
+        if (tower.level === '2' && e.code === 'KeyQ') {
+          wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: '3A' });
+          return;
+        }
+        if (tower.level === '2' && e.code === 'KeyE') {
+          wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: '3B' });
+          return;
         }
       }
     };
 
-    const onKeyUp = (e: KeyboardEvent) => {
-      engineRef.current?.setKey(e.code, false);
-    };
-
     window.addEventListener('keydown', onKeyDown);
-    window.addEventListener('keyup', onKeyUp);
-    return () => {
-      window.removeEventListener('keydown', onKeyDown);
-      window.removeEventListener('keyup', onKeyUp);
-    };
+    return () => window.removeEventListener('keydown', onKeyDown);
   }, []);
 
   return (
     <div className="relative w-screen h-screen overflow-hidden bg-slate-950">
-      {/* Single WebGL Canvas Mount */}
       <div ref={containerRef} className="absolute inset-0 w-full h-full" />
 
-      {/* Active Mode Hint Pill */}
       {phase !== 'lobby' && mode !== 'idle' && (
-        <div className="fixed top-14 right-2 z-20 rounded-lg bg-sky-500 text-slate-950 font-extrabold text-xs px-3 py-1 shadow">
+        <div className="fixed top-14 right-2 z-20 rounded-xl bg-sky-400 text-slate-950 font-extrabold text-xs px-3 py-1.5 shadow-lg">
           {mode === 'build'
-            ? 'Click ô trống để xây tháp (Esc hủy)'
+            ? `Đặt [${pendingBuildType ? TOWER_DEFS[pendingBuildType].shortName : ''}] • Giữ Shift xây liên tiếp (Chuột phải / Esc hủy)`
             : mode === 'rally'
               ? 'Click dải đường xanh để đặt Rally (Esc hủy)'
               : mode === 'ult'
@@ -172,18 +284,17 @@ export default function App() {
         </div>
       )}
 
-      {/* Toasts */}
       {toasts.length > 0 && (
         <div className="fixed left-3 top-16 z-30 flex flex-col gap-1 pointer-events-none">
           {toasts.map((t) => (
             <div
               key={t.id}
-              className={`rounded-lg px-3 py-1.5 text-xs font-semibold shadow-lg ${
+              className={`rounded-xl px-3 py-1.5 text-xs font-semibold shadow-lg ${
                 t.tone === 'warn'
-                  ? 'bg-rose-600/90 text-white'
+                  ? 'bg-rose-600/92 text-white'
                   : t.tone === 'chat'
                     ? 'bg-slate-800/95 border border-emerald-400/50 text-emerald-100'
-                    : 'bg-slate-900/90 border border-sky-400/40 text-sky-100'
+                    : 'bg-slate-900/92 border border-sky-400/50 text-sky-100'
               }`}
             >
               {t.text}
@@ -198,6 +309,7 @@ export default function App() {
         <>
           <TopHud onToggleFullscreen={toggleFullscreen} />
           <BossBar />
+          <TechGatePanel />
           <TowerPanel />
           <BottomHud />
         </>

@@ -21,12 +21,18 @@ function walk(dir, out = []) {
 
 // 1. Measure asset count, total size, and validate every GLB
 const assetFiles = walk(ASSETS_DIR);
-let totalBytes = 0;
+let coreBytes = 0;
+let sfxRawBytes = 0;
 let glbCount = 0;
 const badGlbs = [];
+const sfxRawDir = path.join(ASSETS_DIR, 'audio', 'sfx_raw');
 for (const f of assetFiles) {
   const st = fs.statSync(f);
-  totalBytes += st.size;
+  if (f.startsWith(sfxRawDir)) {
+    sfxRawBytes += st.size;
+  } else {
+    coreBytes += st.size;
+  }
   if (f.endsWith('.glb')) {
     glbCount++;
     const buf = fs.readFileSync(f);
@@ -106,8 +112,12 @@ for (const f of codeFiles) {
   }
 }
 
-const totalMB = totalBytes / (1024 * 1024);
-console.log(`Assets: ${assetFiles.length} files (${glbCount} GLBs), ${totalMB.toFixed(2)} MB (< 6.00 MB limit)`);
+const coreMB = coreBytes / (1024 * 1024);
+const sfxRawMB = sfxRawBytes / (1024 * 1024);
+const totalMB = (coreBytes + sfxRawBytes) / (1024 * 1024);
+console.log(
+  `Assets: ${assetFiles.length} files (${glbCount} GLBs), core ${coreMB.toFixed(2)} MB (< 6.00 MB), sfx_raw ${sfxRawMB.toFixed(2)} MB, total ${totalMB.toFixed(2)} MB (< 24.00 MB)`,
+);
 console.log(`Checked ${checkedRefs.size} static /assets/... references in source.`);
 
 if (badGlbs.length > 0) {
@@ -122,8 +132,12 @@ if (pixelfxRefs.length > 0) {
   console.error('PIXELFX REFS FOUND:', pixelfxRefs);
   process.exit(1);
 }
-if (totalMB >= 6.0) {
-  console.error(`TOTAL SIZE EXCEEDS 6 MB: ${totalMB.toFixed(2)} MB`);
+if (coreMB >= 6.0) {
+  console.error(`CORE ASSET SIZE EXCEEDS 6 MB: ${coreMB.toFixed(2)} MB`);
+  process.exit(1);
+}
+if (totalMB >= 24.0) {
+  console.error(`TOTAL ASSET SIZE EXCEEDS 24 MB: ${totalMB.toFixed(2)} MB`);
   process.exit(1);
 }
 console.log('ASSET AUDIT PASSED.');

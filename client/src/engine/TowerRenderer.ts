@@ -3,11 +3,17 @@ import {
   BUILD_SLOTS,
   RALLY_RADIUS,
   SYNERGY_DEFS,
+  SYNERGY_RADIUS,
   TOWER_DEFS,
   getAllRoadCells,
+  getTowerBranch,
+  getTowerTier,
+  gridDist,
   gridToWorld,
+  matchSynergyPair,
   type MeleeTuple,
   type SynergyLink,
+  type TowerLevel,
   type TowerLockTuple,
   type TowerNetState,
   type TowerType,
@@ -20,11 +26,17 @@ interface TowerVisual {
   group: THREE.Group;
   turret: THREE.Group;
   floater: THREE.Object3D | null;
+  satellites: THREE.Group | null;
+  crown: THREE.Object3D | null;
+  goldHalo: THREE.Mesh | null;
+  ocSprite: THREE.Sprite | null;
   flag: THREE.Group | null;
   lockSprite: THREE.Sprite;
   lockExcl: THREE.Sprite;
   type: TowerType;
   targetYaw: number;
+  recoil: number;
+  baseTurretY: number;
 }
 
 interface MeleeVisual {
@@ -40,6 +52,7 @@ export class TowerRenderer {
   private root = new THREE.Group();
   private synergyGroup = new THREE.Group();
   private previewGroup = new THREE.Group();
+  private previewSynGroup = new THREE.Group();
   private rallyHighlightGroup = new THREE.Group();
   private meleeGroup = new THREE.Group();
 
@@ -48,6 +61,8 @@ export class TowerRenderer {
   private assets: AssetManager;
   private rangeCircle: THREE.Mesh;
   private rangeMat: THREE.MeshBasicMaterial;
+  private ghostMesh: THREE.Group | null = null;
+  private ghostKey = '';
   private roadHighlightMeshes: THREE.Mesh[] = [];
 
   constructor(scene: THREE.Scene, assets: AssetManager) {
@@ -55,28 +70,28 @@ export class TowerRenderer {
     scene.add(this.root);
     this.root.add(this.synergyGroup);
     this.root.add(this.previewGroup);
+    this.root.add(this.previewSynGroup);
     this.root.add(this.rallyHighlightGroup);
     this.root.add(this.meleeGroup);
 
     this.rangeMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
-      opacity: 0.22,
+      opacity: 0.28,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    this.rangeCircle = new THREE.Mesh(new THREE.RingGeometry(0.95, 1.0, 36), this.rangeMat);
+    this.rangeCircle = new THREE.Mesh(new THREE.RingGeometry(0.94, 1.0, 40), this.rangeMat);
     this.rangeCircle.rotation.x = -Math.PI / 2;
     this.rangeCircle.position.y = 0.14;
     this.rangeCircle.visible = false;
     this.previewGroup.add(this.rangeCircle);
 
-    // Prebuild road highlight tiles for Rally Point mode
     const roadCells = getAllRoadCells();
     const hMat = new THREE.MeshBasicMaterial({
       color: 0x4ade80,
       transparent: true,
-      opacity: 0.42,
+      opacity: 0.44,
       depthWrite: false,
     });
     for (const c of roadCells) {
@@ -91,7 +106,15 @@ export class TowerRenderer {
     }
   }
 
-  private addModel(parent: THREE.Object3D, url: string, x = 0, y = 0, z = 0, scale = 1, rotY = 0): THREE.Group | null {
+  private addModel(
+    parent: THREE.Object3D,
+    url: string,
+    x = 0,
+    y = 0,
+    z = 0,
+    scale = 1,
+    rotY = 0,
+  ): THREE.Group | null {
     const c = this.assets.getClone(url);
     if (!c) return null;
     c.position.set(x, y, z);
@@ -99,6 +122,33 @@ export class TowerRenderer {
     c.rotation.y = rotY;
     parent.add(c);
     return c;
+  }
+
+  private makeOverclockSprite(oc: number): THREE.Sprite {
+    const canvas = document.createElement('canvas');
+    canvas.width = 128;
+    canvas.height = 64;
+    const ctx = canvas.getContext('2d')!;
+    ctx.clearRect(0, 0, 128, 64);
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.beginPath();
+    ctx.roundRect(16, 10, 96, 44, 18);
+    ctx.fill();
+    ctx.lineWidth = 4;
+    ctx.strokeStyle = '#facc15';
+    ctx.stroke();
+    ctx.font = 'bold 30px system-ui, sans-serif';
+    ctx.textAlign = 'center';
+    ctx.textBaseline = 'middle';
+    ctx.fillStyle = '#fef08a';
+    ctx.fillText(`+${oc}`, 64, 33);
+    const tex = new THREE.CanvasTexture(canvas);
+    const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
+    const sp = new THREE.Sprite(mat);
+    sp.scale.set(1.25, 0.62, 1);
+    sp.position.set(0, 3.35, 0);
+    sp.renderOrder = 15;
+    return sp;
   }
 
   private buildTowerVisual(t: TowerNetState): TowerVisual {
@@ -110,7 +160,7 @@ export class TowerRenderer {
     // Owner ring (P1 Blue #3b82f6, P2 Orange #f59e0b)
     const ownerColor = t.owner === 1 ? 0x3b82f6 : 0xf59e0b;
     const ring = new THREE.Mesh(
-      new THREE.RingGeometry(0.72, 0.94, 20),
+      new THREE.RingGeometry(0.72, 0.94, 24),
       new THREE.MeshBasicMaterial({ color: ownerColor, side: THREE.DoubleSide }),
     );
     ring.rotation.x = -Math.PI / 2;
@@ -120,19 +170,21 @@ export class TowerRenderer {
     const turret = new THREE.Group();
     group.add(turret);
     let floater: THREE.Object3D | null = null;
-    const lvl = t.level;
+    const tier = getTowerTier(t.level);
+    const branch = getTowerBranch(t.level);
+    const isA = branch === 'A';
+    const isB = branch === 'B';
 
-    // Assemble exact Kenney models per design.md Section 3
     switch (t.type) {
       case 'bunny':
         this.addModel(group, '/assets/models/tower-defense/tower-round-bottom-a.glb', 0, 0, 0, 1.35);
         this.addModel(group, '/assets/models/tower-defense/tower-round-top-a.glb', 0, 0.65, 0, 1.25);
         this.addModel(turret, '/assets/models/cube-pets/animal-bunny.glb', 0, 1.15, 0, 0.85);
-        if (lvl === '3A') {
-          this.addModel(turret, '/assets/models/tower-defense/weapon-ballista.glb', 0, 1.28, 0.45, 0.9);
-        } else if (lvl === '3B') {
-          this.addModel(turret, '/assets/models/blaster/blaster-d.glb', 0.25, 1.38, 0.35, 1.1);
-          this.addModel(turret, '/assets/models/blaster/scope-large-a.glb', 0.25, 1.56, 0.35, 1.1);
+        if (isA) {
+          this.addModel(turret, '/assets/models/tower-defense/weapon-ballista.glb', 0, 1.28, 0.45, 0.92);
+        } else if (isB) {
+          this.addModel(turret, '/assets/models/blaster/blaster-d.glb', 0.25, 1.38, 0.35, 1.12);
+          this.addModel(turret, '/assets/models/blaster/scope-large-a.glb', 0.25, 1.56, 0.35, 1.12);
         } else {
           this.addModel(turret, '/assets/models/mini-forest/weapon-bow.glb', 0.28, 1.35, 0.32, 1.0);
         }
@@ -142,10 +194,10 @@ export class TowerRenderer {
         this.addModel(group, '/assets/models/tower-defense/tower-square-bottom-a.glb', 0, 0, 0, 1.35);
         this.addModel(group, '/assets/models/tower-defense/tower-square-top-a.glb', 0, 0.65, 0, 1.25);
         this.addModel(turret, '/assets/models/cube-pets/animal-squirrel.glb', 0, 1.15, -0.15, 0.85);
-        if (lvl === '3A') {
-          this.addModel(turret, '/assets/models/tower-defense/weapon-catapult.glb', 0, 1.25, 0.3, 0.95);
-        } else if (lvl === '3B') {
-          this.addModel(turret, '/assets/models/tower-defense/weapon-turret.glb', 0, 1.25, 0.35, 0.95);
+        if (isA) {
+          this.addModel(turret, '/assets/models/tower-defense/weapon-catapult.glb', 0, 1.25, 0.3, 0.96);
+        } else if (isB) {
+          this.addModel(turret, '/assets/models/tower-defense/weapon-turret.glb', 0, 1.25, 0.35, 0.96);
         } else {
           this.addModel(turret, '/assets/models/tower-defense/weapon-cannon.glb', 0, 1.25, 0.32, 0.9);
         }
@@ -156,14 +208,28 @@ export class TowerRenderer {
         this.addModel(group, '/assets/models/tower-defense/tower-round-middle-b.glb', 0, 0.55, 0, 1.25);
         this.addModel(group, '/assets/models/tower-defense/tower-round-crystals.glb', 0, 0.95, 0, 1.15);
         this.addModel(turret, '/assets/models/cube-pets/animal-unicorn.glb', 0, 1.25, 0, 0.85);
-        floater = this.addModel(group, '/assets/models/tower-defense/detail-crystal-large.glb', 0, 2.35, 0, lvl.startsWith('3') ? 0.9 : 0.65);
+        floater = this.addModel(
+          group,
+          '/assets/models/tower-defense/detail-crystal-large.glb',
+          0,
+          2.35,
+          0,
+          tier >= 4 ? 0.95 : tier === 3 ? 0.85 : 0.65,
+        );
         break;
 
       case 'deer':
         this.addModel(group, '/assets/models/tower-defense/tower-round-bottom-c.glb', 0, 0, 0, 1.35);
         this.addModel(group, '/assets/models/tower-defense/snow-detail-crystal.glb', 0.4, 0.6, 0.3, 0.8);
         this.addModel(turret, '/assets/models/cube-pets/animal-deer.glb', 0, 1.1, 0, 0.88);
-        floater = this.addModel(group, '/assets/models/holiday/snowflake-a.glb', 0, 2.3, 0, lvl.startsWith('3') ? 0.95 : 0.7);
+        floater = this.addModel(
+          group,
+          '/assets/models/holiday/snowflake-a.glb',
+          0,
+          2.3,
+          0,
+          tier >= 4 ? 1.0 : tier === 3 ? 0.9 : 0.7,
+        );
         break;
 
       case 'barracks':
@@ -181,18 +247,25 @@ export class TowerRenderer {
 
       case 'farm':
         this.addModel(group, '/assets/models/nature/crops_dirtDoubleRow.glb', 0, 0.02, 0.25, 1.05);
-        if (lvl === '1') {
+        if (tier === 1) {
           this.addModel(group, '/assets/models/nature/crop_carrot.glb', -0.35, 0.05, 0.35, 1.0);
           this.addModel(group, '/assets/models/nature/crop_carrot.glb', 0.35, 0.05, 0.35, 1.0);
-        } else if (lvl === '2') {
+        } else if (tier === 2) {
           this.addModel(group, '/assets/models/nature/crops_cornStageD.glb', -0.35, 0.05, 0.35, 0.95);
           this.addModel(group, '/assets/models/nature/crops_cornStageD.glb', 0.35, 0.05, 0.35, 0.95);
         } else {
-          this.addModel(group, '/assets/models/nature/crop_pumpkin.glb', -0.35, 0.05, 0.35, 0.95);
-          this.addModel(group, '/assets/models/nature/crop_pumpkin.glb', 0.35, 0.05, 0.35, 0.95);
+          this.addModel(group, '/assets/models/nature/crop_pumpkin.glb', -0.35, 0.05, 0.35, 0.98);
+          this.addModel(group, '/assets/models/nature/crop_pumpkin.glb', 0.35, 0.05, 0.35, 0.98);
         }
         this.addModel(turret, '/assets/models/cube-pets/animal-cow.glb', 0, 0.1, -0.3, 0.85);
-        floater = this.addModel(group, '/assets/models/platformer/coin-gold.glb', 0, 1.85, 0, lvl.startsWith('3') ? 0.95 : 0.72);
+        floater = this.addModel(
+          group,
+          '/assets/models/platformer/coin-gold.glb',
+          0,
+          1.85,
+          0,
+          tier >= 4 ? 1.05 : tier === 3 ? 0.92 : 0.72,
+        );
         break;
 
       case 'elephant':
@@ -200,35 +273,102 @@ export class TowerRenderer {
         this.addModel(group, '/assets/models/mini-dungeon/barrel.glb', 0.52, 0.1, 0.28, 0.75);
         this.addModel(group, '/assets/models/mini-dungeon/barrel.glb', -0.52, 0.1, 0.28, 0.75);
         this.addModel(turret, '/assets/models/cube-pets/animal-elephant.glb', 0, 0.45, 0, 0.98);
-        floater = this.addModel(group, '/assets/models/platformer/star.glb', 0, 2.25, 0, lvl.startsWith('3') ? 0.95 : 0.7);
+        floater = this.addModel(
+          group,
+          '/assets/models/platformer/star.glb',
+          0,
+          2.25,
+          0,
+          tier >= 4 ? 1.05 : tier === 3 ? 0.92 : 0.7,
+        );
         break;
     }
 
-    // Small level badge dot ring on upgraded towers
-    if (lvl !== '1') {
-      const badgeColor = lvl === '2' ? 0x38bdf8 : lvl === '3A' ? 0xfacc15 : 0xf43f5e;
+    // Visual progression rings by tier:
+    // T2: blue ring, T3: amber/rose ring, T4: silver-cyan aura + 2 orbiting crystals, T5: golden halo + crown!
+    let satellites: THREE.Group | null = null;
+    let crown: THREE.Object3D | null = null;
+    let goldHalo: THREE.Mesh | null = null;
+
+    if (tier >= 2) {
+      const badgeColor =
+        tier === 2
+          ? 0x38bdf8
+          : tier === 3
+            ? isA
+              ? 0xfacc15
+              : 0xf43f5e
+            : tier === 4
+              ? 0x7dd3fc
+              : 0xfde047;
       const badge = new THREE.Mesh(
-        new THREE.TorusGeometry(0.62, 0.055, 6, 16),
+        new THREE.TorusGeometry(0.64, tier >= 4 ? 0.075 : 0.055, 6, 20),
         new THREE.MeshBasicMaterial({ color: badgeColor }),
       );
       badge.rotation.x = Math.PI / 2;
-      badge.position.y = 0.25;
+      badge.position.y = 0.24;
       group.add(badge);
     }
 
-    // Rally Flag for Barracks (placed in root so world coords match directly)
+    if (tier >= 4) {
+      // Tier 4+: Azure-Silver orbiting crystals
+      satellites = new THREE.Group();
+      satellites.position.y = 1.45;
+      const cryUrl =
+        tier === 5
+          ? '/assets/models/tower-defense/detail-crystal-large.glb'
+          : '/assets/models/tower-defense/snow-detail-crystal.glb';
+      this.addModel(satellites, cryUrl, 0.95, 0, 0, 0.42);
+      this.addModel(satellites, cryUrl, -0.95, 0, 0, 0.42);
+      group.add(satellites);
+
+      const silverRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.92, 0.04, 6, 28),
+        new THREE.MeshBasicMaterial({
+          color: tier === 5 ? 0xfacc15 : 0xe0f2fe,
+          transparent: true,
+          opacity: 0.85,
+        }),
+      );
+      silverRing.rotation.x = Math.PI / 2;
+      silverRing.position.y = 0.48;
+      group.add(silverRing);
+    }
+
+    if (tier === 5) {
+      // Tier 5 Huyền Thoại: Radiant golden halo + spinning golden crown star!
+      goldHalo = new THREE.Mesh(
+        new THREE.RingGeometry(0.95, 1.32, 32),
+        new THREE.MeshBasicMaterial({
+          color: 0xfacc15,
+          transparent: true,
+          opacity: 0.48,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      goldHalo.rotation.x = -Math.PI / 2;
+      goldHalo.position.y = 0.08;
+      group.add(goldHalo);
+
+      crown = this.addModel(group, '/assets/models/platformer/star.glb', 0, 2.75, 0, 0.82);
+    }
+
+    // Overclock +1/+2/+3 badge sprite
+    const ocSprite = t.overclock > 0 ? this.makeOverclockSprite(t.overclock) : null;
+    if (ocSprite) group.add(ocSprite);
+
     let flag: THREE.Group | null = null;
     if (t.type === 'barracks') {
       flag = this.assets.getClone('/assets/models/mini-forest/flag.glb');
       if (flag) {
         const rw = gridToWorld(t.rallyGx, t.rallyGz);
         flag.position.set(rw.x, 0.08, rw.z);
-        flag.scale.set(1.1, 1.1, 1.1);
+        flag.scale.set(1.15, 1.15, 1.15);
         this.root.add(flag);
       }
     }
 
-    // Lock / Freeze overlay sprites (hidden by default)
     const lockSprite = new THREE.Sprite(
       new THREE.SpriteMaterial({
         map: this.assets.getParticleTexture('twirl_01.png'),
@@ -238,7 +378,7 @@ export class TowerRenderer {
       }),
     );
     lockSprite.position.y = 1.6;
-    lockSprite.scale.set(1.8, 1.8, 1);
+    lockSprite.scale.set(1.85, 1.85, 1);
     lockSprite.visible = false;
     group.add(lockSprite);
 
@@ -249,31 +389,42 @@ export class TowerRenderer {
         depthTest: false,
       }),
     );
-    lockExcl.position.y = 2.7;
+    lockExcl.position.y = 2.85;
     lockExcl.scale.set(1.0, 1.0, 1);
     lockExcl.visible = false;
     group.add(lockExcl);
 
     this.root.add(group);
     return {
-      key: `${t.type}_${t.level}_${t.owner}`,
+      key: `${t.type}_${t.level}_${t.owner}_${t.overclock}`,
       slotIdx: t.slotIdx,
       group,
       turret,
       floater,
+      satellites,
+      crown,
+      goldHalo,
+      ocSprite,
       flag,
       lockSprite,
       lockExcl,
       type: t.type,
       targetYaw: 0,
+      recoil: 0,
+      baseTurretY: turret.position.y,
     };
+  }
+
+  public triggerRecoil(slotIdx: number): void {
+    const vis = this.towers.get(slotIdx);
+    if (vis) vis.recoil = 1.0;
   }
 
   public syncTowers(list: TowerNetState[], synergies: SynergyLink[]): void {
     const alive = new Set<number>();
     for (const t of list) {
       alive.add(t.slotIdx);
-      const key = `${t.type}_${t.level}_${t.owner}`;
+      const key = `${t.type}_${t.level}_${t.owner}_${t.overclock}`;
       const existing = this.towers.get(t.slotIdx);
       if (!existing || existing.key !== key) {
         if (existing) {
@@ -302,7 +453,6 @@ export class TowerRenderer {
       }
     }
 
-    // Rebuild Synergy ground beams
     while (this.synergyGroup.children.length > 0) {
       const ch = this.synergyGroup.children.pop() as THREE.Mesh;
       ch.geometry?.dispose();
@@ -317,11 +467,11 @@ export class TowerRenderer {
       const dist = Math.hypot(wb.x - wa.x, wb.z - wa.z);
       const col = new THREE.Color(SYNERGY_DEFS[syn.id].color);
       const beam = new THREE.Mesh(
-        new THREE.PlaneGeometry(dist, 0.24),
+        new THREE.PlaneGeometry(dist, 0.28),
         new THREE.MeshBasicMaterial({
           color: col,
           transparent: true,
-          opacity: 0.72,
+          opacity: 0.78,
           side: THREE.DoubleSide,
           depthWrite: false,
         }),
@@ -364,7 +514,7 @@ export class TowerRenderer {
           unitKind === 1
             ? '/assets/models/cube-pets/animal-goat.glb'
             : '/assets/models/cube-pets/animal-buffalo.glb';
-        this.addModel(g, url, 0, 0, 0, 0.68);
+        this.addModel(g, url, 0, 0, 0, 0.72);
         if (unitKind === 1) {
           this.addModel(g, '/assets/models/mini-characters/weapon-spear.glb', 0.25, 0.35, 0.1, 0.85, Math.PI / 2);
         } else {
@@ -372,7 +522,7 @@ export class TowerRenderer {
           this.addModel(g, '/assets/models/mini-characters/shield-round.glb', -0.24, 0.3, 0.1, 0.75);
         }
         const ring = new THREE.Mesh(
-          new THREE.RingGeometry(0.32, 0.42, 12),
+          new THREE.RingGeometry(0.32, 0.42, 14),
           new THREE.MeshBasicMaterial({ color: owner === 1 ? 0x3b82f6 : 0xf59e0b, side: THREE.DoubleSide }),
         );
         ring.rotation.x = -Math.PI / 2;
@@ -383,13 +533,13 @@ export class TowerRenderer {
           new THREE.PlaneGeometry(0.75, 0.11),
           new THREE.MeshBasicMaterial({ color: 0x0f172a }),
         );
-        hpBg.position.y = 1.15;
+        hpBg.position.y = 1.18;
         g.add(hpBg);
         const hpFill = new THREE.Mesh(
           new THREE.PlaneGeometry(0.71, 0.07),
           new THREE.MeshBasicMaterial({ color: 0x22c55e }),
         );
-        hpFill.position.set(0, 1.15, 0.01);
+        hpFill.position.set(0, 1.18, 0.01);
         g.add(hpFill);
 
         this.meleeGroup.add(g);
@@ -417,7 +567,12 @@ export class TowerRenderer {
     }
   }
 
-  public showRangePreview(slotIdx: number | null, towerType?: TowerType, level: '1' | '2' | '3A' | '3B' = '1'): void {
+  public showRangePreview(
+    slotIdx: number | null,
+    towerType?: TowerType,
+    level: TowerLevel = '1',
+    colorHex = 0x38bdf8,
+  ): void {
     if (slotIdx === null) {
       this.rangeCircle.visible = false;
       return;
@@ -432,7 +587,113 @@ export class TowerRenderer {
     this.rangeCircle.position.set(w.x, 0.14, w.z);
     const r = rangeCells * 2.0;
     this.rangeCircle.scale.set(r, r, 1);
+    this.rangeMat.color.setHex(colorHex);
     this.rangeCircle.visible = true;
+  }
+
+  /**
+   * Shows translucent 3D ghost tower + range circle + glowing potential synergy beams
+   * when hovering an empty build slot in [1–8] quick-build mode!
+   */
+  public setBuildGhost(
+    slotIdx: number | null,
+    towerType: TowerType | null,
+    affordable: boolean,
+    existingTowers: TowerNetState[],
+    you: 1 | 2,
+    isSolo: boolean,
+  ): void {
+    while (this.previewSynGroup.children.length > 0) {
+      const ch = this.previewSynGroup.children.pop() as THREE.Mesh;
+      ch.geometry?.dispose();
+      (ch.material as THREE.Material)?.dispose();
+    }
+
+    const occupied = slotIdx !== null && existingTowers.some((t) => t.slotIdx === slotIdx);
+    if (slotIdx === null || !towerType || occupied) {
+      if (this.ghostMesh) this.ghostMesh.visible = false;
+      return;
+    }
+
+    const slot = BUILD_SLOTS[slotIdx];
+    if (!slot) return;
+    const w = gridToWorld(slot.gx, slot.gz);
+
+    const key = `${towerType}_${affordable ? 1 : 0}`;
+    if (!this.ghostMesh || this.ghostKey !== key) {
+      if (this.ghostMesh) this.previewGroup.remove(this.ghostMesh);
+      const g = new THREE.Group();
+      const petMap: Record<TowerType, string> = {
+        bunny: 'animal-bunny.glb',
+        squirrel: 'animal-squirrel.glb',
+        unicorn: 'animal-unicorn.glb',
+        deer: 'animal-deer.glb',
+        barracks: 'animal-buffalo.glb',
+        chef: 'animal-panda.glb',
+        farm: 'animal-cow.glb',
+        elephant: 'animal-elephant.glb',
+      };
+      const base = this.assets.getClone(`/assets/models/cube-pets/${petMap[towerType]}`);
+      if (base) {
+        base.scale.setScalar(0.95);
+        base.position.y = 0.7;
+        base.traverse((c) => {
+          if ((c as THREE.Mesh).isMesh) {
+            const m = c as THREE.Mesh;
+            m.material = new THREE.MeshBasicMaterial({
+              color: affordable ? 0x38bdf8 : 0xf43f5e,
+              transparent: true,
+              opacity: 0.52,
+              depthWrite: false,
+            });
+          }
+        });
+        g.add(base);
+      }
+      const pad = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.88, 0.88, 0.14, 20),
+        new THREE.MeshBasicMaterial({
+          color: affordable ? 0x22c55e : 0xef4444,
+          transparent: true,
+          opacity: 0.35,
+          depthWrite: false,
+        }),
+      );
+      pad.position.y = 0.08;
+      g.add(pad);
+      this.previewGroup.add(g);
+      this.ghostMesh = g;
+      this.ghostKey = key;
+    }
+
+    this.ghostMesh.position.set(w.x, 0.08, w.z);
+    this.ghostMesh.visible = true;
+    this.showRangePreview(slotIdx, towerType, '1', affordable ? 0x38bdf8 : 0xf43f5e);
+
+    // Draw potential Synergy preview lines to nearby qualifying towers
+    for (const other of existingTowers) {
+      if (isSolo ? other.type === towerType : other.owner === you) continue;
+      const os = BUILD_SLOTS[other.slotIdx];
+      if (!os || gridDist(slot, os) > SYNERGY_RADIUS) continue;
+      const synId = matchSynergyPair(towerType, other.type);
+      if (!synId) continue;
+      const ow = gridToWorld(os.gx, os.gz);
+      const dist = Math.hypot(ow.x - w.x, ow.z - w.z);
+      const beam = new THREE.Mesh(
+        new THREE.PlaneGeometry(dist, 0.22),
+        new THREE.MeshBasicMaterial({
+          color: new THREE.Color(SYNERGY_DEFS[synId].color),
+          transparent: true,
+          opacity: 0.85,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      beam.rotation.x = -Math.PI / 2;
+      beam.rotation.z = -Math.atan2(ow.z - w.z, ow.x - w.x);
+      beam.position.set((w.x + ow.x) * 0.5, 0.2, (w.z + ow.z) * 0.5);
+      this.previewSynGroup.add(beam);
+    }
   }
 
   public showRallyHighlights(slotIdx: number | null): void {
@@ -451,24 +712,50 @@ export class TowerRenderer {
   public update(dt: number, camera: THREE.Camera): void {
     const t = performance.now() * 0.001;
     for (const vis of this.towers.values()) {
-      // Smooth turret rotation toward target
       const diff = Math.atan2(
         Math.sin(vis.targetYaw - vis.turret.rotation.y),
         Math.cos(vis.targetYaw - vis.turret.rotation.y),
       );
-      vis.turret.rotation.y += diff * Math.min(1, dt * 10);
+      vis.turret.rotation.y += diff * Math.min(1, dt * 11);
 
-      // Gentle float & spin for crystal/snowflake/coin/star props
+      // Gentle idle breathing + crisp firing recoil squash-and-stretch
+      if (vis.recoil > 0) {
+        vis.recoil = Math.max(0, vis.recoil - dt * 6.5);
+        const kick = Math.sin(vis.recoil * Math.PI);
+        vis.turret.scale.set(1 + kick * 0.14, 1 - kick * 0.12, 1 + kick * 0.14);
+        vis.turret.position.y = vis.baseTurretY - kick * 0.08;
+      } else {
+        const breath = Math.sin(t * 2.8 + vis.slotIdx) * 0.025;
+        vis.turret.scale.set(1 - breath * 0.5, 1 + breath, 1 - breath * 0.5);
+        vis.turret.position.y = vis.baseTurretY;
+      }
+
       if (vis.floater) {
-        vis.floater.rotation.y += dt * 1.8;
-        vis.floater.position.y += Math.sin(t * 3 + vis.slotIdx) * 0.003;
+        vis.floater.rotation.y += dt * 1.9;
+        vis.floater.position.y += Math.sin(t * 3.1 + vis.slotIdx) * 0.0025;
+      }
+      if (vis.satellites) {
+        vis.satellites.rotation.y += dt * 2.2;
+      }
+      if (vis.crown) {
+        vis.crown.rotation.y -= dt * 2.4;
+        vis.crown.position.y = 2.75 + Math.sin(t * 3.5 + vis.slotIdx) * 0.1;
+      }
+      if (vis.goldHalo) {
+        const pulse = 0.96 + Math.sin(t * 3.0 + vis.slotIdx) * 0.06;
+        vis.goldHalo.scale.set(pulse, pulse, 1);
+      }
+      if (vis.ocSprite) {
+        vis.ocSprite.position.y = 3.35 + Math.sin(t * 4.0 + vis.slotIdx) * 0.08;
+      }
+      if (vis.flag) {
+        vis.flag.rotation.z = Math.sin(t * 3.4 + vis.slotIdx) * 0.06;
       }
       if (vis.lockSprite.visible) {
         vis.lockSprite.material.rotation += dt * 3.0;
       }
     }
 
-    // Smooth melee interpolation + billboard HP bar
     for (const vis of this.meleeVisuals.values()) {
       vis.group.position.x += (vis.targetX - vis.group.position.x) * Math.min(1, dt * 12);
       vis.group.position.z += (vis.targetZ - vis.group.position.z) * Math.min(1, dt * 12);
@@ -480,7 +767,7 @@ export class TowerRenderer {
   public getTowerWorldPositions(): Array<{ x: number; z: number; scale: number }> {
     const arr: Array<{ x: number; z: number; scale: number }> = [];
     for (const vis of this.towers.values()) {
-      arr.push({ x: vis.group.position.x, z: vis.group.position.z, scale: 1.4 });
+      arr.push({ x: vis.group.position.x, z: vis.group.position.z, scale: 1.45 });
     }
     return arr;
   }

@@ -1,4 +1,4 @@
-import type { ClientMessage, ServerMessage } from '@zoo/shared';
+import { ENEMY_DEFS, type ClientMessage, type ServerMessage } from '@zoo/shared';
 import type { GameEngine } from '../engine/GameEngine';
 import { audioManager } from '../engine/AudioManager';
 import { useGameStore } from '../store/gameStore';
@@ -10,6 +10,7 @@ class WsClient {
   private currentName = 'Đội Trưởng';
   private reconnectTimer: ReturnType<typeof setTimeout> | null = null;
   private intentionalClose = false;
+  private lastBossId: number | null = null;
 
   public bindEngine(engine: GameEngine | null): void {
     this.engine = engine;
@@ -68,6 +69,8 @@ class WsClient {
   public disconnect(): void {
     this.intentionalClose = true;
     this.currentRoomId = '';
+    this.lastBossId = null;
+    audioManager.setBossMusic(false);
     if (this.reconnectTimer) {
       clearTimeout(this.reconnectTimer);
       this.reconnectTimer = null;
@@ -95,12 +98,35 @@ class WsClient {
         sessionStorage.setItem(`zoo_tok_${msg.roomId}`, msg.token);
         window.history.replaceState(null, '', `/r/${msg.roomId}`);
         store.setRoomJoined(msg);
-        audioManager.play('ready.ogg', 0.6);
+        audioManager.playSfx('ready', 0.65);
         break;
 
-      case 'snap':
-        // High-frequency enemy/melee/puddle data goes straight to Three.js engine!
-        this.engine?.applySnapshot(msg.enemies, msg.melee, msg.puddles, msg.locks, msg.syncWin);
+      case 'snap': {
+        const hasBoss = !!msg.boss;
+        this.engine?.applySnapshot(
+          msg.enemies,
+          msg.melee,
+          msg.puddles,
+          msg.locks,
+          msg.syncWin,
+          msg.wave,
+          msg.gateShields,
+          hasBoss,
+        );
+        audioManager.setBossMusic(hasBoss);
+
+        // Trigger dramatic 2.2s Boss Entrance banner when a new Boss steps onto the map
+        if (msg.boss && msg.boss.id !== this.lastBossId) {
+          this.lastBossId = msg.boss.id;
+          const def = ENEMY_DEFS[msg.boss.typeIdx];
+          store.triggerBossEntrance(msg.boss.name, def?.roleTip ?? 'Phối hợp STVL & STPT phá khiên!');
+          audioManager.playSfx('boss_warning', 0.95);
+          audioManager.duckBgm(2200, 0.28);
+          this.engine?.shake(0.35, 0.4);
+        } else if (!msg.boss) {
+          this.lastBossId = null;
+        }
+
         store.applyHudSnap({
           phase: msg.phase,
           isSolo: msg.isSolo,
@@ -109,11 +135,17 @@ class WsClient {
           speed: msg.speed,
           gateHp: msg.gateHp,
           maxGateHp: msg.maxGateHp,
+          gateShields: msg.gateShields,
+          maxGateShields: msg.maxGateShields,
+          gateRepairCount: msg.gateRepairCount,
+          endlessMode: msg.endlessMode,
+          bounty: msg.bounty,
           players: msg.players,
           boss: msg.boss,
           syncWin: msg.syncWin,
         });
         break;
+      }
 
       case 'towers_sync':
         this.engine?.syncTowers(msg.towers, msg.synergies);
@@ -122,16 +154,48 @@ class WsClient {
 
       case 'vfx_event':
         this.engine?.handleVfxEvents(msg.events);
+        for (const ev of msg.events) {
+          if (ev.k === 'levelup' && (ev.kind === '5A' || ev.kind === '5B')) {
+            store.triggerClimaxBanner(
+              'HUYỀN THOẠI GIÁNG THẾ!',
+              ev.sub ? `${ev.sub} đã mở khóa tuyệt kỹ tối thượng!` : 'Tháp đã đạt Cấp 5 Huyền Thoại!',
+              'gold',
+            );
+          } else if (ev.k === 'sync_ult') {
+            store.triggerClimaxBanner(
+              'ĐẠI HỘI SỞ THÚ!',
+              '+50% ST hỗn hợp • Giải khóa mọi tháp • Hồi 100% HP Cận chiến!',
+              'purple',
+            );
+          } else if (ev.k === 'bounty') {
+            store.pushToast(`Thử thách Wave hoàn thành! +${ev.val ?? 0}G (${ev.sub ?? ''})`, 'info');
+          }
+        }
         break;
 
       case 'boss_skill':
         store.setBossAlert(msg.bossName, msg.skillName, msg.hint);
         if (msg.kind === 'shield_phys' || msg.kind === 'shield_magic' || msg.kind === 'shield_dual') {
-          audioManager.play('forceField_002.ogg', 0.8);
+          audioManager.playSfx('boss_shield_up', 0.9);
         } else if (msg.kind === 'break') {
-          audioManager.play('power_up.ogg', 0.8);
-        } else {
-          audioManager.play('impactMetal_heavy_002.ogg', 0.75);
+          audioManager.playSfx('boss_shield_break', 0.95);
+          this.engine?.shake(0.5, 0.35);
+          store.triggerClimaxBanner(msg.skillName, msg.hint, 'cyan');
+        } else if (msg.kind === 'sweep') {
+          audioManager.playSfx('boss_chainsaw', 0.85);
+          this.engine?.shake(0.35, 0.25);
+        } else if (msg.kind === 'net') {
+          audioManager.playSfx('boss_net_trap', 0.85);
+        } else if (msg.kind === 'summon') {
+          audioManager.playSfx('boss_whistle_summon', 0.85);
+        } else if (msg.kind === 'ram') {
+          audioManager.playSfx('boss_train_ram', 0.9);
+          this.engine?.shake(0.5, 0.4);
+        } else if (msg.kind === 'freeze') {
+          audioManager.playSfx('boss_drone_freeze', 0.85);
+        } else if (msg.kind === 'quake') {
+          audioManager.playSfx('boss_stomp', 0.9);
+          this.engine?.shake(0.55, 0.4);
         }
         break;
 
@@ -153,17 +217,18 @@ class WsClient {
 
       case 'chat_bc':
         store.pushToast(`${msg.emote} ${msg.name}${msg.text ? `: ${msg.text}` : ''}`, 'chat');
-        audioManager.play('click1.ogg', 0.4);
+        audioManager.playSfx('click', 0.45);
         break;
 
       case 'game_over':
         store.setGameOver(msg);
-        audioManager.play(msg.won ? 'you_win.ogg' : 'game_over.ogg', 0.85);
+        audioManager.duckBgm(3500, 0.15);
+        audioManager.playSfx(msg.won ? 'victory_fanfare' : 'defeat_sting', 0.95);
         break;
 
       case 'error_msg':
         store.pushToast(msg.message, 'warn');
-        audioManager.play('error_002.ogg', 0.6);
+        audioManager.playSfx('error', 0.7);
         break;
     }
   }

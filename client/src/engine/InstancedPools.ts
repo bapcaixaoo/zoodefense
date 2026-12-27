@@ -4,7 +4,7 @@ import type { AssetManager } from './AssetManager';
 
 interface ProjSlot {
   active: boolean;
-  mesh: THREE.Mesh | THREE.Group;
+  mesh: THREE.Mesh;
   x1: number;
   y1: number;
   z1: number;
@@ -42,6 +42,18 @@ interface DmgNumSlot {
 
 interface ChainBolt {
   line: THREE.Line;
+  age: number;
+  life: number;
+}
+
+interface SkyBolt {
+  mesh: THREE.Mesh;
+  age: number;
+  life: number;
+}
+
+interface ScorchDecal {
+  mesh: THREE.Mesh;
   age: number;
   life: number;
 }
@@ -92,11 +104,12 @@ export class InstancedPools {
   private group = new THREE.Group();
   private assets: AssetManager;
 
-  // Zero-GC pools sized per design.md
   private projPool: ProjSlot[] = [];
   private partPool: ParticleSlot[] = [];
   private dmgPool: DmgNumSlot[] = [];
   private chainBolts: ChainBolt[] = [];
+  private skyBolts: SkyBolt[] = [];
+  private scorches: ScorchDecal[] = [];
   private rings: RingWave[] = [];
   private pings: PingEffect[] = [];
   private puddlesGroup = new THREE.Group();
@@ -111,7 +124,6 @@ export class InstancedPools {
     scene.add(this.group);
     this.group.add(this.puddlesGroup);
 
-    // Pre-allocate 120 projectile slots (lightweight fallback spheres swapped to cached GLB visual)
     const fallbackGeo = new THREE.SphereGeometry(0.18, 6, 5);
     const fallbackMat = new THREE.MeshBasicMaterial({ color: 0xfef08a });
     for (let i = 0; i < 120; i++) {
@@ -134,9 +146,8 @@ export class InstancedPools {
       });
     }
 
-    // Pre-allocate 200 particle billboards
     const defaultTex = assets.getParticleTexture('spark_05.png');
-    for (let i = 0; i < 200; i++) {
+    for (let i = 0; i < 220; i++) {
       const mat = new THREE.SpriteMaterial({
         map: defaultTex,
         transparent: true,
@@ -159,8 +170,7 @@ export class InstancedPools {
       });
     }
 
-    // Pre-allocate 25 floating damage number sprites
-    for (let i = 0; i < 25; i++) {
+    for (let i = 0; i < 28; i++) {
       const canvas = document.createElement('canvas');
       canvas.width = 128;
       canvas.height = 48;
@@ -170,7 +180,7 @@ export class InstancedPools {
       const sp = new THREE.Sprite(mat);
       sp.visible = false;
       sp.scale.set(1.6, 0.6, 1);
-      sp.renderOrder = 20;
+      sp.renderOrder = 22;
       this.group.add(sp);
       this.dmgPool.push({
         active: false,
@@ -184,15 +194,14 @@ export class InstancedPools {
       });
     }
 
-    // Sync Ultimate 4.0s ground ring
     this.syncRingMat = new THREE.MeshBasicMaterial({
       color: 0xfacc15,
       side: THREE.DoubleSide,
       transparent: true,
-      opacity: 0.75,
+      opacity: 0.78,
       depthWrite: false,
     });
-    this.syncRingMesh = new THREE.Mesh(new THREE.RingGeometry(8.5, 9.0, 36), this.syncRingMat);
+    this.syncRingMesh = new THREE.Mesh(new THREE.RingGeometry(8.5, 9.0, 40), this.syncRingMat);
     this.syncRingMesh.rotation.x = -Math.PI / 2;
     this.syncRingMesh.position.y = 0.18;
     this.syncRingGroup.add(this.syncRingMesh);
@@ -206,11 +215,10 @@ export class InstancedPools {
     const w1 = gridToWorld(gx1, gz1);
     const w2 = gridToWorld(gx2, gz2);
 
-    // Reuse or update mesh if kind changed
     if (slot.kind !== kind) {
       const url = PROJ_MODELS[kind];
       const info = url ? this.assets.getFirstMeshInfo(url) : null;
-      if (info && slot.mesh instanceof THREE.Mesh) {
+      if (info) {
         slot.mesh.geometry = info.geometry;
         slot.mesh.material = info.material;
       }
@@ -218,17 +226,17 @@ export class InstancedPools {
     }
 
     const scaleMap: Record<string, number> = {
-      arrow: 1.2,
-      carrot: 1.1,
-      bullet: 1.1,
-      cannonball: 1.2,
-      pumpkin: 0.9,
-      snowflake: 0.9,
-      honey: 0.9,
-      peanut: 0.9,
-      pot: 0.95,
-      cake: 0.85,
-      pie: 0.9,
+      arrow: 1.25,
+      carrot: 1.15,
+      bullet: 1.15,
+      cannonball: 1.25,
+      pumpkin: 0.95,
+      snowflake: 0.95,
+      honey: 0.92,
+      peanut: 0.92,
+      pot: 0.98,
+      cake: 0.88,
+      pie: 0.92,
     };
     const sc = scaleMap[kind] ?? 1.0;
     slot.mesh.scale.set(sc, sc, sc);
@@ -241,27 +249,87 @@ export class InstancedPools {
     slot.z2 = w2.z;
     slot.t = 0;
     slot.dur = kind === 'bullet' ? 0.14 : kind === 'cannonball' || kind === 'pumpkin' ? 0.34 : 0.22;
-    slot.arc = kind === 'cannonball' || kind === 'pumpkin' || kind === 'pot' || kind === 'cake' ? 1.8 : 0.35;
+    slot.arc = kind === 'cannonball' || kind === 'pumpkin' || kind === 'pot' || kind === 'cake' ? 1.85 : 0.35;
     slot.mesh.position.set(w1.x, 1.6, w1.z);
     slot.mesh.visible = true;
   }
 
+  /**
+   * True jagged multi-segment lightning bolt (core white + colored outer arc)!
+   */
   public spawnChain(gx1: number, gz1: number, gx2: number, gz2: number, color = 0xa855f7): void {
     const w1 = gridToWorld(gx1, gz1);
     const w2 = gridToWorld(gx2, gz2);
-    const midX = (w1.x + w2.x) * 0.5 + (Math.random() - 0.5) * 0.6;
-    const midZ = (w1.z + w2.z) * 0.5 + (Math.random() - 0.5) * 0.6;
-    const pts = [
-      new THREE.Vector3(w1.x, 1.5, w1.z),
-      new THREE.Vector3(midX, 1.4, midZ),
-      new THREE.Vector3(w2.x, 0.8, w2.z),
-    ];
+    const segs = 6;
+    const pts: THREE.Vector3[] = [];
+    for (let i = 0; i <= segs; i++) {
+      const u = i / segs;
+      const jitter = i === 0 || i === segs ? 0 : 0.45;
+      pts.push(
+        new THREE.Vector3(
+          w1.x + (w2.x - w1.x) * u + (Math.random() - 0.5) * jitter,
+          1.5 + (0.8 - 1.5) * u + (Math.random() - 0.5) * jitter * 0.7,
+          w1.z + (w2.z - w1.z) * u + (Math.random() - 0.5) * jitter,
+        ),
+      );
+    }
     const geo = new THREE.BufferGeometry().setFromPoints(pts);
-    const mat = new THREE.LineBasicMaterial({ color, transparent: true, opacity: 1 });
-    const line = new THREE.Line(geo, mat);
-    this.group.add(line);
-    this.chainBolts.push({ line, age: 0, life: 0.18 });
-    this.spawnParticles(gx2, gz2, 'spark_05.png', 3, 1.0, 0xfff3b0, 0.32);
+    const outer = new THREE.Line(
+      geo,
+      new THREE.LineBasicMaterial({ color, transparent: true, opacity: 1 }),
+    );
+    const core = new THREE.Line(
+      geo.clone(),
+      new THREE.LineBasicMaterial({ color: 0xffffff, transparent: true, opacity: 0.95 }),
+    );
+    this.group.add(outer);
+    this.group.add(core);
+    this.chainBolts.push({ line: outer, age: 0, life: 0.2 });
+    this.chainBolts.push({ line: core, age: 0, life: 0.14 });
+    this.spawnParticles(gx2, gz2, 'spark_05.png', 4, 1.0, 0xfff3b0, 0.3);
+  }
+
+  public spawnSkyBolt(gx: number, gz: number, color = 0xe879f9): void {
+    const w = gridToWorld(gx, gz);
+    const mesh = new THREE.Mesh(
+      new THREE.CylinderGeometry(0.18, 0.65, 18, 10, 1, true),
+      new THREE.MeshBasicMaterial({
+        color,
+        transparent: true,
+        opacity: 0.92,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    mesh.position.set(w.x, 9, w.z);
+    this.group.add(mesh);
+    this.skyBolts.push({ mesh, age: 0, life: 0.36 });
+    this.spawnParticles(gx, gz, 'star_07.png', 10, 1.8, 0xfef08a, 0.55, 1.15);
+  }
+
+  public spawnScorch(gx: number, gz: number, radiusCells = 1.6): void {
+    if (this.scorches.length >= 16) {
+      const old = this.scorches.shift()!;
+      this.group.remove(old.mesh);
+      old.mesh.geometry.dispose();
+      (old.mesh.material as THREE.Material).dispose();
+    }
+    const w = gridToWorld(gx, gz);
+    const r = radiusCells * 2.1;
+    const mesh = new THREE.Mesh(
+      new THREE.PlaneGeometry(r, r),
+      new THREE.MeshBasicMaterial({
+        map: this.assets.getParticleTexture('scorch_01.png'),
+        transparent: true,
+        opacity: 0.7,
+        depthWrite: false,
+      }),
+    );
+    mesh.rotation.x = -Math.PI / 2;
+    mesh.rotation.z = Math.random() * Math.PI * 2;
+    mesh.position.set(w.x, 0.095, w.z);
+    this.group.add(mesh);
+    this.scorches.push({ mesh, age: 0, life: 3.8 });
   }
 
   public spawnParticles(
@@ -303,9 +371,13 @@ export class InstancedPools {
     }
   }
 
+  public spawnDust(gx: number, gz: number): void {
+    this.spawnParticles(gx, gz, 'dirt_02.png', 1, 0.35, 0xe7d5b8, 0.35, 0.45);
+  }
+
   public spawnRing(gx: number, gz: number, radiusCells: number, color = 0x22d3ee, life = 0.42): void {
     const w = gridToWorld(gx, gz);
-    const geo = new THREE.RingGeometry(0.75, 1.0, 28);
+    const geo = new THREE.RingGeometry(0.75, 1.0, 32);
     const mat = new THREE.MeshBasicMaterial({
       color,
       side: THREE.DoubleSide,
@@ -356,7 +428,7 @@ export class InstancedPools {
       new THREE.MeshBasicMaterial({
         color: col,
         transparent: true,
-        opacity: 0.42,
+        opacity: 0.44,
         side: THREE.DoubleSide,
         depthWrite: false,
       }),
@@ -383,13 +455,14 @@ export class InstancedPools {
       if (!this.puddleMeshes.has(id)) {
         const w = gridToWorld(gx100 / 100, gz100 / 100);
         const r = (rad10 / 10) * 1.9;
-        const color = kind === 1 ? 0xef4444 : kind === 2 ? 0xf9a8d4 : 0xf59e0b;
+        const color =
+          kind === 1 ? 0xef4444 : kind === 2 ? 0xf9a8d4 : kind === 3 ? 0xf97316 : 0xf59e0b;
         const mesh = new THREE.Mesh(
-          new THREE.CircleGeometry(r, 18),
+          new THREE.CircleGeometry(r, 20),
           new THREE.MeshBasicMaterial({
             color,
             transparent: true,
-            opacity: 0.36,
+            opacity: kind === 3 ? 0.34 : 0.4,
             depthWrite: false,
           }),
         );
@@ -420,7 +493,8 @@ export class InstancedPools {
   }
 
   public update(dt: number): void {
-    // Projectiles
+    const now = performance.now() * 0.001;
+
     for (const p of this.projPool) {
       if (!p.active) continue;
       p.t += dt;
@@ -436,7 +510,6 @@ export class InstancedPools {
       }
     }
 
-    // Particles
     for (const p of this.partPool) {
       if (!p.active) continue;
       p.age += dt;
@@ -455,7 +528,6 @@ export class InstancedPools {
       (p.sprite.material as THREE.SpriteMaterial).opacity = 1 - u;
     }
 
-    // Floating damage numbers
     for (const d of this.dmgPool) {
       if (!d.active) continue;
       d.age += dt;
@@ -470,7 +542,6 @@ export class InstancedPools {
       (d.sprite.material as THREE.SpriteMaterial).opacity = Math.max(0, 1 - u * u);
     }
 
-    // Chain bolts
     for (let i = this.chainBolts.length - 1; i >= 0; i--) {
       const b = this.chainBolts[i];
       b.age += dt;
@@ -484,7 +555,36 @@ export class InstancedPools {
       }
     }
 
-    // Rings
+    for (let i = this.skyBolts.length - 1; i >= 0; i--) {
+      const sb = this.skyBolts[i];
+      sb.age += dt;
+      const u = sb.age / sb.life;
+      if (u >= 1) {
+        this.group.remove(sb.mesh);
+        sb.mesh.geometry.dispose();
+        (sb.mesh.material as THREE.Material).dispose();
+        this.skyBolts.splice(i, 1);
+      } else {
+        const sc = 1 - u * 0.65;
+        sb.mesh.scale.set(sc, 1, sc);
+        (sb.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - u) * 0.92;
+      }
+    }
+
+    for (let i = this.scorches.length - 1; i >= 0; i--) {
+      const sc = this.scorches[i];
+      sc.age += dt;
+      const u = sc.age / sc.life;
+      if (u >= 1) {
+        this.group.remove(sc.mesh);
+        sc.mesh.geometry.dispose();
+        (sc.mesh.material as THREE.Material).dispose();
+        this.scorches.splice(i, 1);
+      } else {
+        (sc.mesh.material as THREE.MeshBasicMaterial).opacity = (1 - u) * 0.68;
+      }
+    }
+
     for (let i = this.rings.length - 1; i >= 0; i--) {
       const r = this.rings[i];
       r.age += dt;
@@ -501,7 +601,13 @@ export class InstancedPools {
       }
     }
 
-    // Pings
+    // Gentle pulsing on active puddles
+    let pIdx = 0;
+    for (const mesh of this.puddleMeshes.values()) {
+      const pulse = 0.96 + Math.sin(now * 4 + pIdx++) * 0.04;
+      mesh.scale.set(pulse, pulse, 1);
+    }
+
     for (let i = this.pings.length - 1; i >= 0; i--) {
       const p = this.pings[i];
       p.age += dt;
@@ -514,7 +620,6 @@ export class InstancedPools {
       }
     }
 
-    // Sync Ultimate pulse
     if (this.syncActive) {
       const p = 0.94 + Math.sin(performance.now() * 0.012) * 0.06;
       this.syncRingMesh.scale.set(p, p, 1);

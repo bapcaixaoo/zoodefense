@@ -7,6 +7,58 @@ export const ULT_RADIUS = 3.8;
 export const ULT_BASE_DMG = 320;
 export const SYNC_WINDOW_SEC = 4.0;
 export const SYNC_BONUS_MULT = 1.5;
+export const TECH_CRIT_MULT = 1.6;
+
+function clamp05(lvl: number): number {
+  return Math.max(0, Math.min(5, Math.floor(lvl)));
+}
+
+export function getTechPhysDmgMult(lvl: number): number {
+  return 1 + 0.1 * clamp05(lvl);
+}
+
+export function getTechPhysCritChance(lvl: number): number {
+  return 0.03 * clamp05(lvl);
+}
+
+export function applyCrit(
+  raw: number,
+  critChance: number,
+  roll01: number,
+): { dmg: number; isCrit: boolean } {
+  if (critChance > 0 && roll01 < critChance) {
+    return { dmg: raw * TECH_CRIT_MULT, isCrit: true };
+  }
+  return { dmg: raw, isCrit: false };
+}
+
+export function getTechMagicDmgMult(lvl: number): number {
+  return 1 + 0.1 * clamp05(lvl);
+}
+
+export function getTechMagicPen(lvl: number): number {
+  return 0.05 * clamp05(lvl);
+}
+
+export function getTechMeleeHpMult(lvl: number): number {
+  return 1 + 0.15 * clamp05(lvl);
+}
+
+export function getTechMeleeArmorBonus(lvl: number): number {
+  return 10 * clamp05(lvl);
+}
+
+export function getTechMeleeRespawnMult(lvl: number): number {
+  return 1 - 0.08 * clamp05(lvl);
+}
+
+export function getTechUltCdMult(lvl: number): number {
+  return 1 - 0.08 * clamp05(lvl);
+}
+
+export function getTechUltDmgMult(lvl: number): number {
+  return 1 + 0.15 * clamp05(lvl);
+}
 
 export function calcPhysicalDamage(raw: number, armor: number, armorShred = 0): number {
   const effectiveArmor = Math.max(0, armor * (1 - Math.max(0, Math.min(0.9, armorShred))));

@@ -1,6 +1,7 @@
 import { create } from 'zustand';
 import type {
   BossBarState,
+  MatchSummaryPlayer,
   PingKind,
   PlayerInfo,
   RoomPhase,
@@ -9,7 +10,9 @@ import type {
   TowerNetState,
   TowerType,
   UltKind,
+  WaveBountyState,
 } from '@zoo/shared';
+import { audioManager } from '../engine/AudioManager';
 
 export type InteractionMode = 'idle' | 'build' | 'rally' | 'ult' | 'ping';
 
@@ -25,6 +28,22 @@ export interface GameOverData {
   gateHp: number;
   totalKills: number;
   durationSec: number;
+  syncUlts: number;
+  endlessMode: boolean;
+  mvp: MatchSummaryPlayer[];
+}
+
+export interface BossEntranceBanner {
+  name: string;
+  tip: string;
+  until: number;
+}
+
+export interface ClimaxBanner {
+  title: string;
+  subtitle: string;
+  tone: 'gold' | 'purple' | 'cyan';
+  until: number;
 }
 
 interface GameStoreState {
@@ -39,6 +58,11 @@ interface GameStoreState {
   speed: 1 | 2;
   gateHp: number;
   maxGateHp: number;
+  gateShields: number;
+  maxGateShields: number;
+  gateRepairCount: number;
+  endlessMode: boolean;
+  bounty: WaveBountyState | null;
   players: PlayerInfo[];
   towers: TowerNetState[];
   synergies: SynergyLink[];
@@ -48,21 +72,27 @@ interface GameStoreState {
 
   // UI Selection & Modes
   selectedSlot: number | null;
+  hoveredSlot: number | null;
   pendingBuildType: TowerType | null;
   pendingUltKind: UltKind | null;
   pendingPingKind: PingKind | null;
   mode: InteractionMode;
 
   // Modals & Settings
+  showTechPanel: boolean;
   showEncyclopedia: boolean;
   showSettings: boolean;
   showChat: boolean;
   sfxVolume: number;
   sfxMuted: boolean;
+  bgmVolume: number;
+  bgmMuted: boolean;
   antialias: boolean;
   ultraLight: boolean;
   toasts: ToastItem[];
   lastBossAlert: { bossName: string; skillName: string; hint: string; until: number } | null;
+  bossEntrance: BossEntranceBanner | null;
+  climaxBanner: ClimaxBanner | null;
 
   // Actions
   setConnected: (v: boolean) => void;
@@ -82,6 +112,11 @@ interface GameStoreState {
     speed: 1 | 2;
     gateHp: number;
     maxGateHp: number;
+    gateShields: number;
+    maxGateShields: number;
+    gateRepairCount: number;
+    endlessMode: boolean;
+    bounty: WaveBountyState | null;
     players: PlayerInfo[];
     boss: BossBarState | null;
     syncWin: SyncWindowState | null;
@@ -89,20 +124,25 @@ interface GameStoreState {
   setTowers: (towers: TowerNetState[], synergies: SynergyLink[]) => void;
   setGameOver: (data: GameOverData | null) => void;
   selectSlot: (slotIdx: number | null) => void;
+  setHoveredSlot: (slotIdx: number | null) => void;
   startBuildMode: (type: TowerType) => void;
   startRallyMode: () => void;
   startUltMode: (kind: UltKind) => void;
   startPingMode: (kind: PingKind) => void;
   cancelMode: () => void;
-  toggleModal: (which: 'encyclopedia' | 'settings' | 'chat') => void;
+  toggleModal: (which: 'tech' | 'encyclopedia' | 'settings' | 'chat') => void;
   setAudio: (volume: number, muted: boolean) => void;
+  setBgm: (volume: number, muted: boolean) => void;
   setGraphics: (antialias: boolean, ultraLight: boolean) => void;
   pushToast: (text: string, tone?: ToastItem['tone']) => void;
   setBossAlert: (bossName: string, skillName: string, hint: string) => void;
+  triggerBossEntrance: (name: string, tip: string) => void;
+  triggerClimaxBanner: (title: string, subtitle: string, tone: ClimaxBanner['tone']) => void;
   resetToLobby: () => void;
 }
 
 let nextToastId = 1;
+const initAudio = audioManager.getSettings();
 
 export const useGameStore = create<GameStoreState>((set) => ({
   connected: false,
@@ -116,6 +156,11 @@ export const useGameStore = create<GameStoreState>((set) => ({
   speed: 1,
   gateHp: 20,
   maxGateHp: 20,
+  gateShields: 0,
+  maxGateShields: 3,
+  gateRepairCount: 0,
+  endlessMode: false,
+  bounty: null,
   players: [],
   towers: [],
   synergies: [],
@@ -124,20 +169,26 @@ export const useGameStore = create<GameStoreState>((set) => ({
   gameOver: null,
 
   selectedSlot: null,
+  hoveredSlot: null,
   pendingBuildType: null,
   pendingUltKind: null,
   pendingPingKind: null,
   mode: 'idle',
 
+  showTechPanel: false,
   showEncyclopedia: false,
   showSettings: false,
   showChat: false,
-  sfxVolume: 0.6,
-  sfxMuted: false,
+  sfxVolume: initAudio.sfxVolume,
+  sfxMuted: initAudio.sfxMuted,
+  bgmVolume: initAudio.bgmVolume,
+  bgmMuted: initAudio.bgmMuted,
   antialias: false,
   ultraLight: false,
   toasts: [],
   lastBossAlert: null,
+  bossEntrance: null,
+  climaxBanner: null,
 
   setConnected: (connected) => set({ connected }),
   setPlayerName: (playerName) => set({ playerName }),
@@ -154,7 +205,8 @@ export const useGameStore = create<GameStoreState>((set) => ({
   setTowers: (towers, synergies) => set({ towers, synergies }),
   setGameOver: (gameOver) => set({ gameOver }),
   selectSlot: (selectedSlot) =>
-    set({ selectedSlot, mode: 'idle', pendingUltKind: null, pendingPingKind: null }),
+    set({ selectedSlot, mode: 'idle', pendingBuildType: null, pendingUltKind: null, pendingPingKind: null }),
+  setHoveredSlot: (hoveredSlot) => set({ hoveredSlot }),
   startBuildMode: (type) =>
     set({ mode: 'build', pendingBuildType: type, pendingUltKind: null, pendingPingKind: null }),
   startRallyMode: () =>
@@ -169,17 +221,20 @@ export const useGameStore = create<GameStoreState>((set) => ({
       pendingBuildType: null,
       pendingUltKind: null,
       pendingPingKind: null,
+      showTechPanel: false,
       showEncyclopedia: false,
       showSettings: false,
       showChat: false,
     }),
   toggleModal: (which) =>
     set((s) => ({
+      showTechPanel: which === 'tech' ? !s.showTechPanel : false,
       showEncyclopedia: which === 'encyclopedia' ? !s.showEncyclopedia : false,
       showSettings: which === 'settings' ? !s.showSettings : false,
       showChat: which === 'chat' ? !s.showChat : false,
     })),
   setAudio: (sfxVolume, sfxMuted) => set({ sfxVolume, sfxMuted }),
+  setBgm: (bgmVolume, bgmMuted) => set({ bgmVolume, bgmMuted }),
   setGraphics: (antialias, ultraLight) => set({ antialias, ultraLight }),
   pushToast: (text, tone = 'info') => {
     const id = nextToastId++;
@@ -197,6 +252,24 @@ export const useGameStore = create<GameStoreState>((set) => ({
       );
     }, 4600);
   },
+  triggerBossEntrance: (name, tip) => {
+    const until = Date.now() + 2300;
+    set({ bossEntrance: { name, tip, until } });
+    setTimeout(() => {
+      set((s) =>
+        s.bossEntrance && s.bossEntrance.until <= Date.now() ? { bossEntrance: null } : s,
+      );
+    }, 2400);
+  },
+  triggerClimaxBanner: (title, subtitle, tone) => {
+    const until = Date.now() + 2600;
+    set({ climaxBanner: { title, subtitle, tone, until } });
+    setTimeout(() => {
+      set((s) =>
+        s.climaxBanner && s.climaxBanner.until <= Date.now() ? { climaxBanner: null } : s,
+      );
+    }, 2700);
+  },
   resetToLobby: () =>
     set({
       roomId: '',
@@ -205,8 +278,12 @@ export const useGameStore = create<GameStoreState>((set) => ({
       synergies: [],
       boss: null,
       syncWin: null,
+      bounty: null,
+      endlessMode: false,
       gameOver: null,
       selectedSlot: null,
+      hoveredSlot: null,
+      showTechPanel: false,
       mode: 'idle',
     }),
 }));

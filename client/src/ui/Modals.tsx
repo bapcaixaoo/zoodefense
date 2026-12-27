@@ -1,6 +1,16 @@
 import { useState } from 'react';
-import { Trophy, X } from 'lucide-react';
-import { ENEMY_DEFS, SYNERGY_DEFS, TOWER_DEFS, TOWER_ORDER } from '@zoo/shared';
+import { Award, Infinity as InfinityIcon, Trophy, X } from 'lucide-react';
+import {
+  ENEMY_DEFS,
+  GLOBAL_TECH_COSTS,
+  GLOBAL_TECH_DEFS,
+  OVERCLOCK_BASE_COST,
+  OVERCLOCK_STEP_COST,
+  SYNERGY_DEFS,
+  TECH_BRANCH_ORDER,
+  TOWER_DEFS,
+  TOWER_ORDER,
+} from '@zoo/shared';
 import { audioManager } from '../engine/AudioManager';
 import { wsClient } from '../net/WsClient';
 import { useGameStore } from '../store/gameStore';
@@ -10,23 +20,28 @@ const QUICK_EMOTES = ['👍', '🔥', '🛡️', '💰', '🚀', '❤️'];
 export function EncyclopediaModal() {
   const show = useGameStore((s) => s.showEncyclopedia);
   const cancelMode = useGameStore((s) => s.cancelMode);
-  const [tab, setTab] = useState<'towers' | 'enemies' | 'synergy'>('towers');
+  const [tab, setTab] = useState<'towers' | 'enemies' | 'synergy' | 'tech'>('towers');
   if (!show) return null;
 
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/75 p-4">
       <div className="hud-glass w-full max-w-2xl max-h-[82vh] flex flex-col rounded-2xl overflow-hidden">
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700">
-          <div className="flex gap-2">
-            {(['towers', 'enemies', 'synergy'] as const).map((t) => (
+          <div className="flex flex-wrap gap-1.5">
+            {([
+              ['towers', '8 Tháp (C1–C5)'],
+              ['enemies', '8 Quái & 4 Boss'],
+              ['synergy', '4 Synergy'],
+              ['tech', 'Nghiên Cứu & Cổng'],
+            ] as const).map(([key, label]) => (
               <button
-                key={t}
-                onClick={() => setTab(t)}
+                key={key}
+                onClick={() => setTab(key)}
                 className={`rounded-lg px-3 py-1 text-xs font-bold cursor-pointer ${
-                  tab === t ? 'bg-sky-500 text-slate-950' : 'bg-slate-800 text-slate-300'
+                  tab === key ? 'bg-sky-400 text-slate-950' : 'bg-slate-800 text-slate-300'
                 }`}
               >
-                {t === 'towers' ? '8 Tháp' : t === 'enemies' ? '8 Quái & 4 Boss' : '4 Synergy'}
+                {label}
               </button>
             ))}
           </div>
@@ -37,15 +52,24 @@ export function EncyclopediaModal() {
 
         <div className="overflow-y-auto p-4 space-y-2 text-xs">
           {tab === 'towers' &&
-            TOWER_ORDER.map((type) => {
+            TOWER_ORDER.map((type, idx) => {
               const d = TOWER_DEFS[type];
               return (
-                <div key={type} className="rounded-xl bg-slate-900/70 border border-slate-700 p-2.5">
+                <div key={type} className="rounded-xl bg-slate-900/75 border border-slate-700 p-2.5">
                   <div className="flex justify-between font-bold text-white">
-                    <span>{d.name} ({d.categoryLabel})</span>
-                    <span className="text-yellow-300">{d.cost}G</span>
+                    <span>
+                      <span className="text-amber-300 mr-1">[{idx + 1}]</span>
+                      {d.name} ({d.categoryLabel})
+                    </span>
+                    <span className="text-yellow-300 tabular-nums">{d.cost}G</span>
                   </div>
                   <div className="text-slate-300 text-[11px] mt-0.5">{d.summary}</div>
+                  <div className="text-[10px] text-amber-200/90 mt-1">
+                    <b>5A:</b> {d.levels['5A'].title} — {d.levels['5A'].tier5Passive}
+                  </div>
+                  <div className="text-[10px] text-rose-200/90">
+                    <b>5B:</b> {d.levels['5B'].title} — {d.levels['5B'].tier5Passive}
+                  </div>
                   <div className="text-sky-300 text-[10px] mt-0.5">Synergy: {d.synergyHint}</div>
                 </div>
               );
@@ -56,13 +80,13 @@ export function EncyclopediaModal() {
               <div
                 key={e.typeIdx}
                 className={`rounded-xl p-2.5 border ${
-                  e.isBoss ? 'bg-rose-950/40 border-rose-500/50' : 'bg-slate-900/70 border-slate-700'
+                  e.isBoss ? 'bg-rose-950/45 border-rose-500/60' : 'bg-slate-900/75 border-slate-700'
                 }`}
               >
                 <div className="flex justify-between font-bold text-white">
                   <span>{e.isBoss ? `BOSS W${e.introWave}: ` : ''}{e.name}</span>
-                  <span className="text-[10px] text-slate-300">
-                    HP {e.baseHp} • Giáp {e.armor} • KP {e.mr} • Tốc {e.speed}
+                  <span className="text-[10px] text-slate-300 tabular-nums">
+                    HP {e.baseHp.toLocaleString()} • Giáp {e.armor} • KP {e.mr} • Tốc {e.speed}
                   </span>
                 </div>
                 <div className="text-[11px] text-slate-300 mt-0.5">{e.roleTip}</div>
@@ -73,13 +97,51 @@ export function EncyclopediaModal() {
             Object.values(SYNERGY_DEFS).map((s) => (
               <div
                 key={s.id}
-                className="rounded-xl bg-slate-900/70 p-3 border"
+                className="rounded-xl bg-slate-900/75 p-3 border"
                 style={{ borderColor: s.color }}
               >
                 <div className="font-extrabold" style={{ color: s.color }}>{s.name}</div>
                 <div className="text-[11px] text-slate-200 mt-0.5">{s.desc}</div>
               </div>
             ))}
+
+          {tab === 'tech' && (
+            <div className="space-y-2.5">
+              <div className="rounded-xl bg-slate-900/75 border border-yellow-400/50 p-3">
+                <div className="font-extrabold text-yellow-300">
+                  Cường Hóa Quá Tải (Overclock +1, +2, +3...)
+                </div>
+                <div className="text-[11px] text-slate-200 mt-0.5">
+                  Tháp Cấp 5 vẫn nâng cấp vô hạn ({OVERCLOCK_BASE_COST}G, +{OVERCLOCK_STEP_COST}G/bậc).
+                  Mỗi bậc tăng +15% ST (+18% HP/ST cận chiến, +15% sản lượng Nông Trại) &amp; +5% Tốc đánh.
+                </div>
+              </div>
+              {TECH_BRANCH_ORDER.map((b) => {
+                const td = GLOBAL_TECH_DEFS[b];
+                return (
+                  <div
+                    key={b}
+                    className="rounded-xl bg-slate-900/75 p-2.5 border border-slate-700"
+                  >
+                    <div className="flex justify-between font-bold" style={{ color: td.color }}>
+                      <span>{td.name}</span>
+                      <span className="text-[10px] text-slate-300 tabular-nums">
+                        {GLOBAL_TECH_COSTS.join(' / ')}G
+                      </span>
+                    </div>
+                    <div className="text-[11px] text-slate-200 mt-0.5">{td.summary}</div>
+                  </div>
+                );
+              })}
+              <div className="rounded-xl bg-slate-900/75 border border-emerald-400/50 p-3">
+                <div className="font-extrabold text-emerald-300">Gia Cố Cổng Sở Thú (Dùng Chung)</div>
+                <div className="text-[11px] text-slate-200 mt-0.5">
+                  Sửa Cổng (+2 HP, tối đa 20 HP): 150G (+75G mỗi lần). Khiên Năng Lượng (tối đa 3 lớp):
+                  250G / 400G / 600G — chặn 100% ST quái thường hoặc giảm 50% ST Boss.
+                </div>
+              </div>
+            </div>
+          )}
         </div>
       </div>
     </div>
@@ -90,18 +152,21 @@ export function SettingsModal() {
   const show = useGameStore((s) => s.showSettings);
   const sfxVolume = useGameStore((s) => s.sfxVolume);
   const sfxMuted = useGameStore((s) => s.sfxMuted);
+  const bgmVolume = useGameStore((s) => s.bgmVolume);
+  const bgmMuted = useGameStore((s) => s.bgmMuted);
   const antialias = useGameStore((s) => s.antialias);
   const ultraLight = useGameStore((s) => s.ultraLight);
   const setAudio = useGameStore((s) => s.setAudio);
+  const setBgm = useGameStore((s) => s.setBgm);
   const setGraphics = useGameStore((s) => s.setGraphics);
   const cancelMode = useGameStore((s) => s.cancelMode);
 
   if (!show) return null;
   return (
     <div className="fixed inset-0 z-40 flex items-center justify-center bg-slate-950/70 p-4">
-      <div className="hud-glass w-full max-w-sm rounded-2xl p-4 text-xs space-y-4">
+      <div className="hud-glass w-full max-w-sm rounded-2xl p-4 text-xs space-y-3.5">
         <div className="flex items-center justify-between">
-          <span className="font-extrabold text-sm text-white">Cài Đặt</span>
+          <span className="font-display font-extrabold text-base text-white">Cài Đặt</span>
           <button onClick={cancelMode} className="p-1 hover:bg-slate-700 rounded cursor-pointer">
             <X className="w-4 h-4" />
           </button>
@@ -110,7 +175,7 @@ export function SettingsModal() {
         <div>
           <div className="flex justify-between mb-1">
             <span>Âm lượng SFX</span>
-            <span>{Math.round(sfxVolume * 100)}%</span>
+            <span className="tabular-nums">{Math.round(sfxVolume * 100)}%</span>
           </div>
           <input
             type="range"
@@ -127,8 +192,28 @@ export function SettingsModal() {
           />
         </div>
 
+        <div>
+          <div className="flex justify-between mb-1">
+            <span>Âm lượng Nhạc nền BGM [M]</span>
+            <span className="tabular-nums">{Math.round(bgmVolume * 100)}%</span>
+          </div>
+          <input
+            type="range"
+            min={0}
+            max={1}
+            step={0.05}
+            value={bgmVolume}
+            onChange={(e) => {
+              const v = Number(e.target.value);
+              setBgm(v, bgmMuted);
+              audioManager.setBgmVolume(v);
+            }}
+            className="w-full accent-amber-400"
+          />
+        </div>
+
         <label className="flex items-center justify-between cursor-pointer">
-          <span>Đồ họa Siêu nhẹ (pixelRatio = 1.0)</span>
+          <span>Đồ họa: Siêu nhẹ (mượt laptop yếu)</span>
           <input
             type="checkbox"
             checked={ultraLight}
@@ -138,7 +223,7 @@ export function SettingsModal() {
         </label>
 
         <label className="flex items-center justify-between cursor-pointer">
-          <span>Khử răng cưa (Antialias — cần tải lại)</span>
+          <span>Khử răng cưa (cần tải lại trang)</span>
           <input
             type="checkbox"
             checked={antialias}
@@ -147,11 +232,13 @@ export function SettingsModal() {
           />
         </label>
 
-        <div className="text-[10px] text-slate-400 space-y-0.5 border-t border-slate-700 pt-2">
-          <div><b>WASD / Q / E:</b> Di chuyển & xoay Camera</div>
-          <div><b>1 / 2 / 3:</b> Góc nhìn Toàn cảnh / Hợp lưu / Điện ảnh</div>
-          <div><b>SPACE:</b> Ultimate / Sync Ultimate • <b>G:</b> Chuyển +50G</div>
-          <div><b>R:</b> Đặt Rally • <b>Alt+Click:</b> Ping 3D • <b>F:</b> Fullscreen</div>
+        <div className="text-[10px] text-slate-300 space-y-0.5 border-t border-slate-700 pt-2 leading-relaxed">
+          <div><b>1–8:</b> Mua nhanh 8 loại Tháp (Shift+Click xây liên tiếp)</div>
+          <div><b>U:</b> Nâng cấp nhanh • <b>Q / E:</b> Chọn nhánh 3A / 3B ở Cấp 2</div>
+          <div><b>T:</b> Nghiên Cứu Toàn Đội &amp; Gia Cố Cổng • <b>R:</b> Cờ Rally</div>
+          <div><b>X / Backspace:</b> Bán nhanh • <b>Enter:</b> Gọi Wave sớm</div>
+          <div><b>SPACE:</b> Ultimate / Sync Ult • <b>G:</b> Chuyển +50G</div>
+          <div><b>M:</b> Bật/Tắt BGM • <b>Alt+Click:</b> Ping 3D • <b>F:</b> Fullscreen</div>
         </div>
       </div>
     </div>
@@ -174,7 +261,7 @@ export function ChatModal() {
   return (
     <div className="fixed right-2 top-16 z-30 w-64 hud-glass rounded-2xl p-3 text-xs space-y-2">
       <div className="flex items-center justify-between">
-        <span className="font-bold text-white">Emote & Chat Nhanh</span>
+        <span className="font-bold text-white">Emote &amp; Chat Nhanh</span>
         <button onClick={cancelMode} className="p-0.5 hover:bg-slate-700 rounded cursor-pointer">
           <X className="w-4 h-4" />
         </button>
@@ -205,7 +292,7 @@ export function ChatModal() {
         />
         <button
           onClick={sendText}
-          className="rounded-lg bg-sky-500 text-slate-950 font-bold px-2.5 cursor-pointer"
+          className="rounded-lg bg-sky-400 text-slate-950 font-bold px-2.5 cursor-pointer"
         >
           Gửi
         </button>
@@ -216,44 +303,101 @@ export function ChatModal() {
 
 export function EndGameModal() {
   const gameOver = useGameStore((s) => s.gameOver);
+  const setGameOver = useGameStore((s) => s.setGameOver);
   if (!gameOver) return null;
 
   return (
-    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/80 p-4">
-      <div className="hud-glass w-full max-w-sm rounded-2xl p-6 text-center space-y-4">
+    <div className="fixed inset-0 z-50 flex items-center justify-center bg-slate-950/82 p-4">
+      <div className="hud-glass w-full max-w-md rounded-2xl p-6 text-center space-y-4">
         <Trophy
           className={`w-12 h-12 mx-auto ${gameOver.won ? 'text-amber-400' : 'text-rose-500'}`}
         />
-        <h2 className={`text-2xl font-black ${gameOver.won ? 'text-amber-300' : 'text-rose-400'}`}>
+        <h2 className={`font-display text-3xl font-extrabold ${gameOver.won ? 'text-amber-300' : 'text-rose-400'}`}>
           {gameOver.won ? 'CHIẾN THẮNG!' : 'THẤT BẠI!'}
         </h2>
-        <div className="grid grid-cols-3 gap-2 text-xs">
-          <div className="rounded-lg bg-slate-900/70 p-2">
-            <div className="text-slate-400">Wave</div>
-            <div className="font-bold text-white">{gameOver.wave}/20</div>
+        <div className="grid grid-cols-4 gap-2 text-xs">
+          <div className="rounded-xl bg-slate-900/75 p-2">
+            <div className="text-slate-400 text-[10px]">Wave</div>
+            <div className="font-bold text-white tabular-nums">{gameOver.wave}</div>
           </div>
-          <div className="rounded-lg bg-slate-900/70 p-2">
-            <div className="text-slate-400">Tiêu diệt</div>
-            <div className="font-bold text-amber-300">{gameOver.totalKills}</div>
+          <div className="rounded-xl bg-slate-900/75 p-2">
+            <div className="text-slate-400 text-[10px]">Tiêu diệt</div>
+            <div className="font-bold text-amber-300 tabular-nums">{gameOver.totalKills}</div>
           </div>
-          <div className="rounded-lg bg-slate-900/70 p-2">
-            <div className="text-slate-400">Thời gian</div>
-            <div className="font-bold text-sky-300">{Math.floor(gameOver.durationSec / 60)}p{gameOver.durationSec % 60}s</div>
+          <div className="rounded-xl bg-slate-900/75 p-2">
+            <div className="text-slate-400 text-[10px]">Sync Ult</div>
+            <div className="font-bold text-purple-300 tabular-nums">{gameOver.syncUlts}</div>
+          </div>
+          <div className="rounded-xl bg-slate-900/75 p-2">
+            <div className="text-slate-400 text-[10px]">Thời gian</div>
+            <div className="font-bold text-sky-300 tabular-nums">
+              {Math.floor(gameOver.durationSec / 60)}p{gameOver.durationSec % 60}s
+            </div>
           </div>
         </div>
-        <div className="flex gap-2">
-          <button
-            onClick={() => wsClient.send({ type: 'restart_game' })}
-            className="flex-1 rounded-xl bg-emerald-500 hover:bg-emerald-400 text-slate-950 font-extrabold py-2 text-sm cursor-pointer"
-          >
-            Chơi Lại
-          </button>
-          <button
-            onClick={() => wsClient.disconnect()}
-            className="flex-1 rounded-xl bg-slate-700 hover:bg-slate-600 text-white font-bold py-2 text-sm cursor-pointer"
-          >
-            Về Sảnh
-          </button>
+
+        {/* MVP & Match Stats */}
+        {gameOver.mvp && gameOver.mvp.length > 0 && (
+          <div className="space-y-1.5 text-left">
+            <div className="text-[10px] font-bold uppercase tracking-wider text-amber-300 flex items-center gap-1">
+              <Award className="w-3.5 h-3.5" /> Bảng Danh Hiệu MVP
+            </div>
+            {gameOver.mvp.map((m) => (
+              <div
+                key={m.slot}
+                className="rounded-xl bg-slate-900/75 border border-slate-700 p-2.5 text-xs flex items-center justify-between gap-2"
+              >
+                <div className="min-w-0">
+                  <div className="font-bold text-white truncate">
+                    P{m.slot}: {m.name}
+                  </div>
+                  <div className="flex flex-wrap gap-1 mt-0.5">
+                    {m.titles.map((title) => (
+                      <span
+                        key={title}
+                        className="rounded bg-amber-400/20 border border-amber-400/50 px-1.5 py-0.5 text-[9px] font-bold text-amber-200"
+                      >
+                        {title}
+                      </span>
+                    ))}
+                  </div>
+                </div>
+                <div className="text-right text-[10px] text-slate-300 tabular-nums shrink-0">
+                  <div>ST: <b className="text-amber-300">{m.totalDmg.toLocaleString()}</b></div>
+                  <div>Tiêu: <b className="text-yellow-300">{m.goldSpent.toLocaleString()}G</b></div>
+                </div>
+              </div>
+            ))}
+          </div>
+        )}
+
+        <div className="flex flex-col gap-2">
+          {gameOver.won && !gameOver.endlessMode && (
+            <button
+              onClick={() => {
+                wsClient.send({ type: 'continue_endless' });
+                setGameOver(null);
+              }}
+              className="btn-tactile w-full flex items-center justify-center gap-1.5 rounded-xl bg-gradient-to-r from-purple-500 to-fuchsia-500 text-white font-extrabold py-2.5 text-sm cursor-pointer"
+            >
+              <InfinityIcon className="w-4 h-4" />
+              Chơi Tiếp Vô Tận (Wave 21+)
+            </button>
+          )}
+          <div className="flex gap-2">
+            <button
+              onClick={() => wsClient.send({ type: 'restart_game' })}
+              className="btn-tactile flex-1 rounded-xl bg-emerald-400 text-slate-950 font-extrabold py-2 text-sm cursor-pointer"
+            >
+              Chơi Lại
+            </button>
+            <button
+              onClick={() => wsClient.disconnect()}
+              className="btn-tactile flex-1 rounded-xl bg-slate-700 text-white font-bold py-2 text-sm cursor-pointer"
+            >
+              Về Sảnh
+            </button>
+          </div>
         </div>
       </div>
     </div>

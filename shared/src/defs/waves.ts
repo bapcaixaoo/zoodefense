@@ -260,3 +260,101 @@ export const WAVE_DEFS: readonly WaveDef[] = [
 ];
 
 export const TOTAL_WAVES = WAVE_DEFS.length;
+
+export type BountyKind = 'no_leak' | 'fast_clear' | 'synergy_2' | 'tier4_ready';
+
+export interface WaveBountyDef {
+  wave: number;
+  kind: BountyKind;
+  title: string;
+  desc: string;
+  rewardPerPlayer: number;
+  timeLimitSec?: number;
+}
+
+export const WAVE_BOUNTIES: Record<number, WaveBountyDef> = {
+  3: {
+    wave: 3,
+    kind: 'no_leak',
+    title: 'Thành Lũy Vững Vàng',
+    desc: 'Không để lọt quái qua cổng ở Wave 3',
+    rewardPerPlayer: 60,
+  },
+  6: {
+    wave: 6,
+    kind: 'fast_clear',
+    title: 'Phá Trận Siêu Tốc',
+    desc: 'Dọn sạch Wave 6 trong vòng 35s',
+    rewardPerPlayer: 75,
+    timeLimitSec: 35,
+  },
+  9: {
+    wave: 9,
+    kind: 'synergy_2',
+    title: 'Đồng Tâm Hiệp Lực',
+    desc: 'Duy trì ít nhất 2 liên kết Cộng Hưởng',
+    rewardPerPlayer: 70,
+  },
+  12: {
+    wave: 12,
+    kind: 'no_leak',
+    title: 'Lá Chắn Không Thủng',
+    desc: 'Không mất HP Cổng ở Wave 12',
+    rewardPerPlayer: 85,
+  },
+  16: {
+    wave: 16,
+    kind: 'tier4_ready',
+    title: 'Đội Hình Đại Sư',
+    desc: 'Sở hữu ít nhất 2 tháp Cấp 4+',
+    rewardPerPlayer: 90,
+  },
+  18: {
+    wave: 18,
+    kind: 'fast_clear',
+    title: 'Càn Quét Thần Tốc',
+    desc: 'Dọn sạch Wave 18 trong vòng 45s',
+    rewardPerPlayer: 100,
+    timeLimitSec: 45,
+  },
+};
+
+export function getWaveBounty(wave: number): WaveBountyDef | null {
+  return WAVE_BOUNTIES[wave] ?? null;
+}
+
+export function getWaveDef(wave: number): WaveDef {
+  if (wave >= 1 && wave <= WAVE_DEFS.length) {
+    return WAVE_DEFS[wave - 1];
+  }
+  const extra = Math.max(1, wave - TOTAL_WAVES);
+  const isBossWave = wave % 5 === 0;
+  const bossCycle = [8, 9, 10, 11];
+  const bossIdx = bossCycle[Math.floor((wave - 25) / 5) % bossCycle.length] ?? 11;
+  const bossNames: Record<number, string> = {
+    8: 'LÂM TẶC TỐI THƯỢNG',
+    9: 'THỢ SĂN VÔ TẬN',
+    10: 'ĐẦU MÁY HỦY DIỆT',
+    11: 'TITAN-OMEGA',
+  };
+  const groups: SpawnGroup[] = [
+    { typeIdx: 2, count: 10 + Math.min(14, extra * 2), interval: 0.72, laneMode: 'AB' },
+    { typeIdx: 3, count: 10 + Math.min(14, extra * 2), interval: 0.72, laneMode: 'AB', delay: 1.0 },
+    { typeIdx: 5, count: 8 + Math.min(10, extra), interval: 0.8, laneMode: 'AB', delay: 2.0 },
+    { typeIdx: 7, count: 6 + Math.min(10, extra), interval: 1.15, laneMode: 'AB', delay: 3.0 },
+  ];
+  if (isBossWave) {
+    groups.unshift({ typeIdx: bossIdx, count: 1, interval: 1.0, laneMode: 'A' });
+  }
+  return {
+    wave,
+    laneLabel: 'A + B',
+    clearBonusPerPlayer: 200 + extra * 25,
+    isBossWave,
+    bossName: isBossWave ? `${bossNames[bossIdx]} (W${wave})` : undefined,
+    tip: isBossWave
+      ? 'CHẾ ĐỘ VÔ TẬN: Boss trở lại mạnh hơn — Đẩy mạnh Quá Tải & Tech!'
+      : 'CHẾ ĐỘ VÔ TẬN: Làn sóng quái tăng cường không giới hạn!',
+    groups,
+  };
+}

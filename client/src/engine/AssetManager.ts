@@ -1,11 +1,13 @@
 import * as THREE from 'three';
 import { GLTFLoader } from 'three/examples/jsm/loaders/GLTFLoader.js';
+import * as SkeletonUtils from 'three/examples/jsm/utils/SkeletonUtils.js';
 
 export class AssetManager {
   private loader = new GLTFLoader();
   private texLoader = new THREE.TextureLoader();
   private modelCache = new Map<string, Promise<THREE.Group | null>>();
   private resolvedModels = new Map<string, THREE.Group>();
+  private skinnedUrls = new Set<string>();
   private texCache = new Map<string, THREE.Texture>();
 
   public loadModel(url: string): Promise<THREE.Group | null> {
@@ -17,24 +19,36 @@ export class AssetManager {
         url,
         (gltf) => {
           const root = gltf.scene;
+          let hasSkin = false;
           root.traverse((obj) => {
+            if ((obj as THREE.SkinnedMesh).isSkinnedMesh) {
+              hasSkin = true;
+            }
             if ((obj as THREE.Mesh).isMesh) {
               const mesh = obj as THREE.Mesh;
               mesh.castShadow = false;
               mesh.receiveShadow = false;
               const mats = Array.isArray(mesh.material) ? mesh.material : [mesh.material];
               for (const m of mats) {
-                if (m && 'envMap' in m) {
+                if (!m) continue;
+                if ('envMap' in m) {
                   (m as THREE.MeshStandardMaterial).envMap = null;
                 }
-                if (m && (m as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
+                if ((m as THREE.MeshStandardMaterial).isMeshStandardMaterial) {
                   const std = m as THREE.MeshStandardMaterial;
-                  std.roughness = Math.max(0.65, std.roughness);
-                  std.metalness = Math.min(0.25, std.metalness);
+                  std.roughness = Math.max(0.56, Math.min(0.84, std.roughness));
+                  std.metalness = Math.min(0.18, std.metalness);
+                  std.side = THREE.DoubleSide;
+                  if (std.map) {
+                    std.map.colorSpace = THREE.SRGBColorSpace;
+                    std.map.needsUpdate = true;
+                    std.color.setHex(0xffffff);
+                  }
                 }
               }
             }
           });
+          if (hasSkin) this.skinnedUrls.add(url);
           this.resolvedModels.set(url, root);
           resolve(root);
         },
@@ -52,11 +66,17 @@ export class AssetManager {
   public getClone(url: string): THREE.Group | null {
     const base = this.resolvedModels.get(url);
     if (!base) return null;
-    // Share geometry and material across clones for low memory & draw overhead
+    // CRITICAL: SkinnedMesh GLBs (Boss 1, 2, 4) require SkeletonUtils.clone
+    // so skeleton bone references remain bound and render cleanly!
+    if (this.skinnedUrls.has(url)) {
+      return SkeletonUtils.clone(base) as THREE.Group;
+    }
     return base.clone(true);
   }
 
-  public getFirstMeshInfo(url: string): { geometry: THREE.BufferGeometry; material: THREE.Material } | null {
+  public getFirstMeshInfo(
+    url: string,
+  ): { geometry: THREE.BufferGeometry; material: THREE.Material } | null {
     const base = this.resolvedModels.get(url);
     if (!base) return null;
     let found: { geometry: THREE.BufferGeometry; material: THREE.Material } | null = null;
@@ -111,15 +131,15 @@ export class AssetManager {
       '/assets/models/mini-dungeon/barrel.glb',
       '/assets/models/tower-defense/selection-a.glb',
       // Herbivores (9)
-      '/assets/models/cube-pets/animal-bunny.glb',
-      '/assets/models/cube-pets/animal-squirrel.glb',
-      '/assets/models/cube-pets/animal-unicorn.glb',
-      '/assets/models/cube-pets/animal-deer.glb',
       '/assets/models/cube-pets/animal-buffalo.glb',
+      '/assets/models/cube-pets/animal-bunny.glb',
+      '/assets/models/cube-pets/animal-cow.glb',
+      '/assets/models/cube-pets/animal-deer.glb',
+      '/assets/models/cube-pets/animal-elephant.glb',
       '/assets/models/cube-pets/animal-goat.glb',
       '/assets/models/cube-pets/animal-panda.glb',
-      '/assets/models/cube-pets/animal-cow.glb',
-      '/assets/models/cube-pets/animal-elephant.glb',
+      '/assets/models/cube-pets/animal-squirrel.glb',
+      '/assets/models/cube-pets/animal-unicorn.glb',
       // Enemies (8)
       '/assets/models/cube-pets/animal-hyena.glb',
       '/assets/models/cube-pets/animal-fox.glb',
@@ -181,7 +201,6 @@ export class AssetManager {
       '/assets/models/food/pie.glb',
     ];
 
-    // Preload particle & emote textures synchronously into GPU loader queue
     for (const p of [
       'circle_02.png',
       'dirt_02.png',
