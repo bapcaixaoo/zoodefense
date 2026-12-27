@@ -226,6 +226,9 @@ export class RoomManager {
       case 'tower_upgrade':
         err = sim.upgradeTower(slot, msg.slotIdx, msg.targetLevel);
         break;
+      case 'tower_equip_mod':
+        err = sim.equipTowerMod(slot, msg.slotIdx, msg.mod);
+        break;
       case 'tower_sell':
         err = sim.sellTower(slot, msg.slotIdx);
         break;

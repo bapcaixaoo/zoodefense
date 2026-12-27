@@ -1,14 +1,19 @@
 import {
   BUILD_SLOTS,
+  CONFLUENCE_POS,
   ENEMY_DEFS,
+  GATE_POS,
   GATE_REPAIR_HP,
   GATE_SHIELD_COSTS,
   GLOBAL_TECH_COSTS,
   GLOBAL_TECH_MAX_LEVEL,
+  GRID_H,
+  GRID_W,
   LANE_LENGTH_A,
   LANE_LENGTH_B,
   MAX_FARMS_PER_PLAYER,
   MAX_GATE_SHIELDS,
+  MAX_OVERCLOCK,
   SELL_REFUND_RATE,
   STATUS_ARMOR_SHRED,
   STATUS_BLIND,
@@ -25,6 +30,7 @@ import {
   SYNC_ULT_RADIUS,
   SYNC_WINDOW_SEC,
   TOWER_DEFS,
+  TOWER_MOD_DEFS,
   TOTAL_WAVES,
   ULT_BASE_DMG,
   ULT_COOLDOWN_COOP,
@@ -58,7 +64,7 @@ import {
   getTowerTier,
   getWaveBounty,
   getWaveDef,
-  gridDist,
+  gridDistSq,
   isValidRallyPoint,
   isValidUpgradeTransition,
   sampleLaneGrid,
@@ -76,6 +82,7 @@ import {
   type TechBranch,
   type TowerLevel,
   type TowerLockTuple,
+  type TowerMod,
   type TowerNetState,
   type TowerType,
   type UltKind,
@@ -102,6 +109,7 @@ export interface SimEnemy {
   gold: number;
   gateDmg: number;
   isBoss: boolean;
+  isElite: boolean;
   bossNum?: 1 | 2 | 3 | 4;
   hitCount: number;
   // Shields
@@ -128,7 +136,9 @@ export interface SimEnemy {
   spicyTimer: number;
   spicyMult: number;
   magicVulnTimer: number;
+  magicVulnMult: number;
   sonicVulnTimer: number;
+  sonicVulnMult: number;
   blindPct: number;
   blindTimer: number;
   paralyzeTimer: number;
@@ -151,6 +161,7 @@ export interface SimTower {
   type: TowerType;
   level: TowerLevel;
   overclock: number;
+  mod: TowerMod | null;
   invested: number;
   totalDmg: number;
   targetMode: TargetMode;
@@ -205,6 +216,7 @@ export interface SimPuddle {
   burnType: 'phys' | 'magic';
   spicyMult: number;
   stripDual: boolean;
+  stripDualPct: number;
   timeLeft: number;
   ownerSlotIdx: number;
 }
@@ -236,6 +248,10 @@ function makePlayer(slot: 1 | 2, name: string, gold: number): PlayerInfo {
   };
 }
 
+const ULTIMATE_SYNC_RADIUS_SQ = SYNC_ULT_RADIUS * SYNC_ULT_RADIUS;
+const ULT_RADIUS_SQ = ULT_RADIUS * ULT_RADIUS;
+const MAX_DMG_VFX_PER_TICK = 8;
+
 export class Simulation {
   public phase: RoomPhase = 'lobby';
   public isSolo = false;
@@ -255,23 +271,28 @@ export class Simulation {
 
   public players: [PlayerInfo, PlayerInfo];
   private enemies: SimEnemy[] = [];
+  private enemyById = new Map<number, SimEnemy>();
   private towers = new Map<number, SimTower>();
   private synergies: SynergyLink[] = [];
+  private synergyMaskBySlot = new Map<number, number>(); // bit 0=shatter, 1=conductive, 2=fortress, 3=triumph
   private meleeUnits: SimMeleeUnit[] = [];
   private puddles: SimPuddle[] = [];
   private pendingSpawns: PendingSpawn[] = [];
   private vfxQueue: VfxEventItem[] = [];
+  private dmgVfxThisTick = 0;
   private syncWin: SyncWindowState | null = null;
   private activeBounty: WaveBountyState | null = null;
   private waveStartedAtSim = 0;
   private waveStartGateHp = 20;
-  private towersDirty = true;
   private nextId = 1;
   private goldSplitFlip = false;
   private lastBossWarning = '';
   private lastBossWarnTimer = 0;
   private emit: SimEmitCallbacks;
   private rng: () => number;
+
+  // Preallocated scratch buffers to avoid allocations in hot loops
+  private hitIdSet = new Set<number>();
 
   constructor(emit: SimEmitCallbacks, rng: () => number = Math.random) {
     this.emit = emit;
@@ -298,17 +319,19 @@ export class Simulation {
     this.syncUltCount = 0;
     this.startedAt = Date.now();
     this.enemies = [];
+    this.enemyById.clear();
     this.towers.clear();
     this.synergies = [];
+    this.synergyMaskBySlot.clear();
     this.meleeUnits = [];
     this.puddles = [];
     this.pendingSpawns = [];
     this.vfxQueue = [];
+    this.dmgVfxThisTick = 0;
     this.syncWin = null;
     this.activeBounty = null;
     this.waveStartedAtSim = 0;
     this.waveStartGateHp = 20;
-    this.towersDirty = true;
     this.lastBossWarning = '';
     this.lastBossWarnTimer = 0;
 
@@ -318,7 +341,7 @@ export class Simulation {
     const p2Conn = this.players[1].connected;
 
     this.players = [
-      makePlayer(1, p1Name, isSolo ? 360 : 250),
+      makePlayer(1, p1Name, isSolo ? 400 : 250),
       makePlayer(2, p2Name, isSolo ? 0 : 250),
     ];
     this.players[0].connected = p1Conn;
@@ -362,7 +385,7 @@ export class Simulation {
         this.players[0].gold += bonus;
         this.players[1].gold += bonus;
       }
-      this.vfxQueue.push({ k: 'gold', x: 10.5, z: 7.5, val: bonus, sub: 'early' });
+      this.vfxQueue.push({ k: 'gold', x: CONFLUENCE_POS.gx, z: CONFLUENCE_POS.gz, val: bonus, sub: 'early' });
       this.beginWave(this.wave);
     }
   }
@@ -399,6 +422,7 @@ export class Simulation {
       type: towerType,
       level: '1',
       overclock: 0,
+      mod: null,
       invested: def.cost,
       totalDmg: 0,
       targetMode: 'first',
@@ -408,7 +432,7 @@ export class Simulation {
       shotCount: 0,
       lastTargetId: null,
       rampStacks: 0,
-      incomeTimer: def.levels['1'].incomeInterval ?? 11,
+      incomeTimer: def.levels['1'].incomeInterval ?? 13,
       waveTimer: 1.5,
       bloomTimer: 4.0,
       lockReason: null,
@@ -449,6 +473,9 @@ export class Simulation {
 
     if (targetLevel === 'overclock') {
       const cost = getOverclockCost(tower.overclock);
+      if (cost === null) {
+        return `Quá Tải đã đạt tối đa (+${MAX_OVERCLOCK}).`;
+      }
       if (p.gold < cost) return `Không đủ Vàng Quá Tải (cần ${cost}G).`;
       p.gold -= cost;
       p.goldSpent += cost;
@@ -492,6 +519,45 @@ export class Simulation {
     return null;
   }
 
+  public equipTowerMod(playerSlot: 1 | 2, slotIdx: number, mod: TowerMod): string | null {
+    if (this.phase === 'lobby' || this.phase === 'won' || this.phase === 'lost') {
+      return 'Trận đấu chưa bắt đầu.';
+    }
+    const tower = this.towers.get(slotIdx);
+    if (!tower) return 'Không tìm thấy tháp.';
+    if (!this.isSolo && tower.owner !== playerSlot) {
+      return 'Chỉ chủ sở hữu mới được gắn Ấn Ký cho tháp này.';
+    }
+    if (getTowerTier(tower.level) < 3) {
+      return 'Cần nâng tháp lên Cấp 3 trở lên mới có thể gắn Ấn Ký.';
+    }
+    const modDef = TOWER_MOD_DEFS[mod];
+    if (!modDef) return 'Ấn Ký không hợp lệ.';
+    if (tower.mod === mod) return `Tháp đã gắn ${modDef.name}.`;
+    const p = this.players[playerSlot - 1];
+    if (p.gold < modDef.cost) return `Không đủ Vàng gắn Ấn Ký (cần ${modDef.cost}G).`;
+
+    p.gold -= modDef.cost;
+    p.goldSpent += modDef.cost;
+    tower.mod = mod;
+    tower.invested += modDef.cost;
+
+    if (tower.type === 'barracks') {
+      this.syncBarracksUnits(tower);
+    }
+    const slot = BUILD_SLOTS[slotIdx];
+    this.vfxQueue.push({
+      k: 'mod_equip',
+      x: slot.gx,
+      z: slot.gz,
+      kind: mod,
+      sub: modDef.name,
+      slotIdx,
+    });
+    this.flushTowersSync();
+    return null;
+  }
+
   public upgradeTech(playerSlot: 1 | 2, branch: TechBranch): string | null {
     if (this.phase === 'lobby' || this.phase === 'won' || this.phase === 'lost') {
       return 'Trận đấu chưa bắt đầu.';
@@ -499,7 +565,7 @@ export class Simulation {
     const p = this.players[playerSlot - 1];
     const cur = p.tech[branch];
     if (typeof cur !== 'number') return 'Nhánh nghiên cứu không hợp lệ.';
-    if (cur >= GLOBAL_TECH_MAX_LEVEL) return 'Đã đạt cấp tối đa (5/5).';
+    if (cur >= GLOBAL_TECH_MAX_LEVEL) return `Đã đạt cấp tối đa (${GLOBAL_TECH_MAX_LEVEL}/${GLOBAL_TECH_MAX_LEVEL}).`;
     const cost = GLOBAL_TECH_COSTS[cur];
     if (p.gold < cost) return `Không đủ Vàng nghiên cứu (cần ${cost}G).`;
 
@@ -516,7 +582,13 @@ export class Simulation {
     }
 
     this.vfxQueue.push({ k: 'sfx', kind: 'tech_research' });
-    this.vfxQueue.push({ k: 'levelup', x: 10.5, z: 7.5, kind: `tech_${branch}`, val: cur + 1 });
+    this.vfxQueue.push({
+      k: 'levelup',
+      x: CONFLUENCE_POS.gx,
+      z: CONFLUENCE_POS.gz,
+      kind: `tech_${branch}`,
+      val: cur + 1,
+    });
     return null;
   }
 
@@ -533,7 +605,7 @@ export class Simulation {
     p.goldSpent += cost;
     this.gateRepairCount++;
     this.gateHp = Math.min(this.maxGateHp, this.gateHp + GATE_REPAIR_HP);
-    this.vfxQueue.push({ k: 'gate_shield', kind: 'repair', x: 20, z: 8, val: GATE_REPAIR_HP });
+    this.vfxQueue.push({ k: 'gate_shield', kind: 'repair', x: GATE_POS.gx, z: GATE_POS.gz, val: GATE_REPAIR_HP });
     return null;
   }
 
@@ -549,7 +621,7 @@ export class Simulation {
     p.gold -= cost;
     p.goldSpent += cost;
     this.gateShields++;
-    this.vfxQueue.push({ k: 'gate_shield', kind: 'shield', x: 20, z: 8, val: this.gateShields });
+    this.vfxQueue.push({ k: 'gate_shield', kind: 'shield', x: GATE_POS.gx, z: GATE_POS.gz, val: this.gateShields });
     return null;
   }
 
@@ -566,7 +638,7 @@ export class Simulation {
     for (const u of this.meleeUnits) {
       if (u.slotIdx === slotIdx) {
         for (const eid of u.engagedIds) {
-          const e = this.enemies.find((x) => x.id === eid);
+          const e = this.enemyById.get(eid);
           if (e && e.engagedById === u.id) e.engagedById = null;
         }
       }
@@ -591,7 +663,7 @@ export class Simulation {
     for (const u of this.meleeUnits) {
       if (u.slotIdx !== slotIdx) continue;
       for (const eid of u.engagedIds) {
-        const e = this.enemies.find((x) => x.id === eid);
+        const e = this.enemyById.get(eid);
         if (e && e.engagedById === u.id) e.engagedById = null;
       }
       u.engagedIds = [];
@@ -599,7 +671,6 @@ export class Simulation {
     this.recomputeSynergies();
     this.syncBarracksUnits(tower);
     this.vfxQueue.push({ k: 'sfx', kind: 'rally_flag' });
-    this.towersDirty = true;
     this.flushTowersSync();
     return null;
   }
@@ -609,7 +680,6 @@ export class Simulation {
     if (!tower) return 'Không tìm thấy tháp.';
     if (!this.isSolo && tower.owner !== playerSlot) return 'Chỉ chủ sở hữu mới đổi ưu tiên.';
     tower.targetMode = mode;
-    this.towersDirty = true;
     this.flushTowersSync();
     return null;
   }
@@ -625,8 +695,8 @@ export class Simulation {
     to.gold += amt;
     this.vfxQueue.push({
       k: 'gold',
-      x: 10.5,
-      z: 7.5,
+      x: CONFLUENCE_POS.gx,
+      z: CONFLUENCE_POS.gz,
       val: amt,
       sub: `transfer_${fromSlot}_${to.slot}`,
     });
@@ -662,8 +732,8 @@ export class Simulation {
       p.ultCd1 = cd;
     }
 
-    const tx = Math.max(0.5, Math.min(21.5, gx));
-    const tz = Math.max(0.5, Math.min(15.5, gz));
+    const tx = Math.max(0.5, Math.min(GRID_W - 0.5, gx));
+    const tz = Math.max(0.5, Math.min(GRID_H - 0.5, gz));
     const ultDmgMult = getTechUltDmgMult(p.tech.ult);
 
     this.applyUltimateEffect(kind, tx, tz, ultDmgMult, playerSlot);
@@ -675,7 +745,7 @@ export class Simulation {
       this.syncWin.timeLeft > 0 &&
       this.syncWin.ultKind !== kind &&
       (this.isSolo || this.syncWin.byPlayer !== playerSlot) &&
-      Math.hypot(tx - this.syncWin.gx, tz - this.syncWin.gz) <= SYNC_ULT_RADIUS
+      gridDistSq(tx, tz, this.syncWin.gx, this.syncWin.gz) <= ULTIMATE_SYNC_RADIUS_SQ
     ) {
       const sx = (tx + this.syncWin.gx) * 0.5;
       const sz = (tz + this.syncWin.gz) * 0.5;
@@ -707,7 +777,7 @@ export class Simulation {
   ): void {
     for (const e of this.enemies) {
       if (e.hp <= 0) continue;
-      if (gridDist({ gx: e.gx, gz: e.gz }, { gx: tx, gz: tz }) > ULT_RADIUS) continue;
+      if (gridDistSq(e.gx, e.gz, tx, tz) > ULT_RADIUS_SQ) continue;
 
       if (kind === 'carrot_rain') {
         if (e.isBoss && e.shieldMagic > 0) {
@@ -728,18 +798,20 @@ export class Simulation {
       }
     }
     if (kind === 'carrot_rain') {
-      this.vfxQueue.push({ k: 'scorch', x: tx, z: tz, r: ULT_RADIUS * 0.85 });
+      this.vfxQueue.push({ k: 'scorch', x: tx, z: tz, r: ULT_RADIUS * 0.9 });
     } else {
-      this.vfxQueue.push({ k: 'bolt_sky', x: tx, z: tz, r: ULT_RADIUS * 0.75 });
+      this.vfxQueue.push({ k: 'bolt_sky', x: tx, z: tz, r: ULT_RADIUS * 0.85 });
     }
   }
 
   private triggerSyncUltimate(sx: number, sz: number, ultMult: number, ownerSlot: 1 | 2): void {
     this.syncUltCount++;
     const bonusHalf = ULT_BASE_DMG * SYNC_BONUS_MULT * ultMult * 0.5;
+    const rad = ULT_RADIUS + 1.5;
+    const radSq = rad * rad;
     for (const e of this.enemies) {
       if (e.hp <= 0) continue;
-      if (gridDist({ gx: e.gx, gz: e.gz }, { gx: sx, gz: sz }) > ULT_RADIUS + 1.2) continue;
+      if (gridDistSq(e.gx, e.gz, sx, sz) > radSq) continue;
       this.dealDamage(e, bonusHalf, 'phys', -1, true, ownerSlot);
       this.dealDamage(e, bonusHalf, 'magic', -1, true, ownerSlot);
     }
@@ -756,16 +828,16 @@ export class Simulation {
       }
     }
 
-    this.vfxQueue.push({ k: 'sync_ult', x: sx, z: sz, r: ULT_RADIUS + 1.2 });
+    this.vfxQueue.push({ k: 'sync_ult', x: sx, z: sz, r: rad });
     this.emit.send({
       type: 'boss_skill',
       bossName: 'ĐẠI HỘI SỞ THÚ',
       skillName: 'SYNC ULTIMATE!',
-      hint: '+50% ST hỗn hợp • Giải khóa mọi tháp • Hồi 100% HP Cận chiến!',
+      hint: '+60% ST hỗn hợp • Giải khóa mọi tháp • Hồi 100% HP Cận chiến!',
       kind: 'break',
       gx: sx,
       gz: sz,
-      radius: ULT_RADIUS + 1.2,
+      radius: rad,
     });
   }
 
@@ -786,6 +858,7 @@ export class Simulation {
 
   public stepSim(dt: number): void {
     this.simTime += dt;
+    this.dmgVfxThisTick = 0;
 
     for (const p of this.players) {
       if (p.ultCd1 > 0) p.ultCd1 = Math.max(0, p.ultCd1 - dt);
@@ -879,7 +952,7 @@ export class Simulation {
         passed = this.gateHp >= this.waveStartGateHp;
         break;
       case 'fast_clear':
-        passed = elapsed <= (this.activeBounty.timeLimitSec ?? 40);
+        passed = elapsed <= (this.activeBounty.timeLimitSec ?? 45);
         break;
       case 'synergy_2':
         passed = this.synergies.length >= 2;
@@ -904,8 +977,8 @@ export class Simulation {
       }
       this.vfxQueue.push({
         k: 'bounty',
-        x: 10.5,
-        z: 7.5,
+        x: CONFLUENCE_POS.gx,
+        z: CONFLUENCE_POS.gz,
         val: reward,
         sub: this.activeBounty.title,
       });
@@ -953,7 +1026,7 @@ export class Simulation {
 
     this.evaluateBountyAtClear();
 
-    // Farm end-of-wave bonus & 5B gate healing
+    // Farm end-of-wave bonus, 5B/6B gate healing & 6B gate shield every 3 waves
     for (const t of this.towers.values()) {
       if (t.type !== 'farm') continue;
       const stats = TOWER_DEFS.farm.levels[t.level];
@@ -961,16 +1034,20 @@ export class Simulation {
       const bonus = Math.round((stats.waveBonus ?? 0) * ocMult);
       this.players[t.owner - 1].gold += bonus;
       const slot = BUILD_SLOTS[t.slotIdx];
-      this.vfxQueue.push({ k: 'gold', x: slot.gx, z: slot.gz, val: bonus });
+      this.vfxQueue.push({ k: 'farm_coins', x: slot.gx, z: slot.gz, val: bonus });
       if (!this.isSolo && stats.allyDividend && stats.allyDividend > 0) {
         const ally = this.players[t.owner === 1 ? 1 : 0];
         const div = Math.round(bonus * stats.allyDividend);
         ally.gold += div;
         this.vfxQueue.push({ k: 'gold', x: slot.gx, z: slot.gz, val: div, sub: 'div' });
       }
-      if (t.level === '5B' && this.gateHp < this.maxGateHp) {
+      if ((t.level === '5B' || t.level === '6B') && this.gateHp < this.maxGateHp) {
         this.gateHp = Math.min(this.maxGateHp, this.gateHp + 1);
-        this.vfxQueue.push({ k: 'gate_shield', kind: 'repair', x: 20, z: 8, val: 1 });
+        this.vfxQueue.push({ k: 'gate_shield', kind: 'repair', x: GATE_POS.gx, z: GATE_POS.gz, val: 1 });
+      }
+      if (t.level === '6B' && this.wave % 3 === 0 && this.gateShields < this.maxGateShields) {
+        this.gateShields++;
+        this.vfxQueue.push({ k: 'gate_shield', kind: 'shield', x: GATE_POS.gx, z: GATE_POS.gz, val: this.gateShields });
       }
     }
 
@@ -1018,6 +1095,7 @@ export class Simulation {
       gold: def.gold,
       gateDmg: def.gateDmg,
       isBoss: def.isBoss,
+      isElite: !!def.isElite,
       bossNum: def.bossNum,
       hitCount: 0,
       shieldPhys: 0,
@@ -1042,7 +1120,9 @@ export class Simulation {
       spicyTimer: 0,
       spicyMult: 1.2,
       magicVulnTimer: 0,
+      magicVulnMult: 1.18,
       sonicVulnTimer: 0,
+      sonicVulnMult: 1.2,
       blindPct: 0,
       blindTimer: 0,
       paralyzeTimer: 0,
@@ -1057,6 +1137,7 @@ export class Simulation {
       ramTimer: 0,
     };
     this.enemies.push(e);
+    this.enemyById.set(e.id, e);
     return e;
   }
 
@@ -1075,9 +1156,10 @@ export class Simulation {
         this.puddles.splice(i, 1);
         continue;
       }
+      const rSq = p.radius * p.radius;
       for (const e of this.enemies) {
         if (e.hp <= 0) continue;
-        if (gridDist({ gx: e.gx, gz: e.gz }, { gx: p.gx, gz: p.gz }) <= p.radius) {
+        if (gridDistSq(e.gx, e.gz, p.gx, p.gz) <= rSq) {
           e.slowPct = Math.max(e.slowPct, p.slowPct);
           e.slowTimer = Math.max(e.slowTimer, 0.35);
           if (p.dmgReduce > 0) {
@@ -1088,9 +1170,9 @@ export class Simulation {
             e.spicyTimer = Math.max(e.spicyTimer, 0.45);
             e.spicyMult = Math.max(e.spicyMult, p.spicyMult);
             if (p.stripDual) {
-              e.armorShredPct = Math.max(e.armorShredPct, 0.2);
+              e.armorShredPct = Math.max(e.armorShredPct, p.stripDualPct);
               e.armorShredTimer = Math.max(e.armorShredTimer, 4.0);
-              e.mrShredPct = Math.max(e.mrShredPct, 0.2);
+              e.mrShredPct = Math.max(e.mrShredPct, p.stripDualPct);
               e.mrShredTimer = Math.max(e.mrShredTimer, 4.0);
             }
           }
@@ -1127,8 +1209,14 @@ export class Simulation {
         e.spicyTimer -= dt;
         if (e.spicyTimer <= 0) e.spicyMult = 1.2;
       }
-      if (e.magicVulnTimer > 0) e.magicVulnTimer -= dt;
-      if (e.sonicVulnTimer > 0) e.sonicVulnTimer -= dt;
+      if (e.magicVulnTimer > 0) {
+        e.magicVulnTimer -= dt;
+        if (e.magicVulnTimer <= 0) e.magicVulnMult = 1.18;
+      }
+      if (e.sonicVulnTimer > 0) {
+        e.sonicVulnTimer -= dt;
+        if (e.sonicVulnTimer <= 0) e.sonicVulnMult = 1.2;
+      }
       if (e.blindTimer > 0) {
         e.blindTimer -= dt;
         if (e.blindTimer <= 0) e.blindPct = 0;
@@ -1159,13 +1247,13 @@ export class Simulation {
           e.lionCd = 5.0;
           for (const ally of this.enemies) {
             if (ally.hp <= 0) continue;
-            if (gridDist({ gx: ally.gx, gz: ally.gz }, { gx: e.gx, gz: e.gz }) <= 3.0) {
+            if (gridDistSq(ally.gx, ally.gz, e.gx, e.gz) <= 9.0) {
               ally.lionBuffTimer = 4.0;
               ally.hp = Math.min(ally.maxHp, ally.hp + ally.maxHp * 0.12);
             }
           }
           this.vfxQueue.push({ k: 'sonic', x: e.gx, z: e.gz, r: 3.0, color: 0xf59e0b });
-          this.vfxQueue.push({ k: 'sfx', kind: 'lion_roar' });
+          this.vfxQueue.push({ k: 'sfx', kind: 'enemy_lion_roar' });
         }
       }
 
@@ -1175,9 +1263,13 @@ export class Simulation {
 
       let blocker: SimMeleeUnit | undefined;
       if (e.engagedById !== null) {
-        blocker = this.meleeUnits.find(
-          (u) => u.id === e.engagedById && u.respawnTimer <= 0 && u.hp > 0,
-        );
+        for (let m = 0; m < this.meleeUnits.length; m++) {
+          const u = this.meleeUnits[m];
+          if (u.id === e.engagedById && u.respawnTimer <= 0 && u.hp > 0) {
+            blocker = u;
+            break;
+          }
+        }
         if (!blocker) e.engagedById = null;
       }
 
@@ -1201,7 +1293,15 @@ export class Simulation {
           const bTower = this.towers.get(blocker.slotIdx);
           if (bTower && bTower.type === 'barracks') {
             const refl =
-              bTower.level === '3A' ? 0.2 : bTower.level === '4A' ? 0.28 : bTower.level === '5A' ? 0.35 : 0;
+              bTower.level === '3A'
+                ? 0.2
+                : bTower.level === '4A'
+                  ? 0.28
+                  : bTower.level === '5A'
+                    ? 0.35
+                    : bTower.level === '6A'
+                      ? 0.42
+                      : 0;
             if (refl > 0) {
               this.dealDamage(e, raw * refl, 'phys', bTower.slotIdx, false);
             }
@@ -1216,7 +1316,7 @@ export class Simulation {
       }
 
       const laneLen = e.lane === 0 ? LANE_LENGTH_A : LANE_LENGTH_B;
-      let spdMult = 1 - Math.min(0.65, e.slowPct);
+      let spdMult = 1 - Math.min(0.68, e.slowPct);
       if (e.lionBuffTimer > 0) spdMult *= 1.3;
       if (e.ramTimer > 0) spdMult *= 2.0;
       const moveDist = e.speed * spdMult * dt;
@@ -1241,14 +1341,14 @@ export class Simulation {
       if (e.isBoss) {
         const reduced = Math.ceil(e.gateDmg * 0.5);
         this.gateHp -= reduced;
-        this.vfxQueue.push({ k: 'gate_shield', kind: 'absorb_boss', x: 20, z: 8, val: reduced });
+        this.vfxQueue.push({ k: 'gate_shield', kind: 'absorb_boss', x: GATE_POS.gx, z: GATE_POS.gz, val: reduced });
       } else {
-        this.vfxQueue.push({ k: 'gate_shield', kind: 'absorb', x: 20, z: 8, val: 0 });
+        this.vfxQueue.push({ k: 'gate_shield', kind: 'absorb', x: GATE_POS.gx, z: GATE_POS.gz, val: 0 });
       }
       return;
     }
     this.gateHp -= e.gateDmg;
-    this.vfxQueue.push({ k: 'boom', x: 20, z: 8, r: 1.8, color: 0xef4444 });
+    this.vfxQueue.push({ k: 'boom', x: GATE_POS.gx, z: GATE_POS.gz, r: 2.2, color: 0xef4444 });
     this.vfxQueue.push({ k: 'sfx', kind: 'gate_hit' });
   }
 
@@ -1259,17 +1359,17 @@ export class Simulation {
     if (e.bossNum === 1) {
       if (hpRatio <= 0.6 && !e.triggeredFlags.has('b1_shield')) {
         e.triggeredFlags.add('b1_shield');
-        const sh = getScaledBossShield(def?.physShieldBase ?? 900, false, this.isSolo);
+        const sh = getScaledBossShield(def?.physShieldBase ?? 1600, false, this.isSolo);
         e.shieldPhys = sh;
         e.shieldPhysMax = sh;
-        e.shieldTimer = 12;
-        this.broadcastBossSkill(e, 'KHIÊN GIÁP THÉP', 'Dồn STPT / Bão Tố Kỳ Lân phá Khiên!', 'shield_phys', 2.5);
+        e.shieldTimer = 14;
+        this.broadcastBossSkill(e, 'KHIÊN GIÁP THÉP', `Khiên Giáp ${sh} — Dồn STPT / Bão Tố Kỳ Lân!`, 'shield_phys', 2.8);
       }
       e.bossSkillCd1 -= dt;
       if (e.bossSkillCd1 <= 0) {
         e.bossSkillCd1 = 10;
-        this.knockbackNearbyMelee(e, 2.5, 2.0, 35, true);
-        this.broadcastBossSkill(e, 'QUÉT CƯA HÚC VĂNG', 'Cận chiến bị choáng 2.0s!', 'sweep', 2.5);
+        this.knockbackNearbyMelee(e, 2.8, 2.0, 42, true);
+        this.broadcastBossSkill(e, 'QUÉT CƯA HÚC VĂNG', 'Cận chiến bị choáng 2.0s!', 'sweep', 2.8);
       }
     }
 
@@ -1277,28 +1377,30 @@ export class Simulation {
       for (const [flag, thr] of [['b2_s1', 0.7], ['b2_s2', 0.35]] as const) {
         if (hpRatio <= thr && !e.triggeredFlags.has(flag)) {
           e.triggeredFlags.add(flag);
-          const sh = getScaledBossShield(def?.magicShieldBase ?? 1750, false, this.isSolo);
+          const sh = getScaledBossShield(def?.magicShieldBase ?? 4800, false, this.isSolo);
           e.shieldMagic = sh;
           e.shieldMagicMax = sh;
-          e.shieldTimer = 14;
-          this.broadcastBossSkill(e, 'MÀN PHÉP NGỤY TRANG', 'Dồn STVL / Mưa Cà Rốt phá Khiên Phép!', 'shield_magic', 2.5);
+          e.shieldTimer = 15;
+          this.broadcastBossSkill(e, 'MÀN PHÉP NGỤY TRANG', `Khiên Phép ${sh} — Dồn STVL / Mưa Cà Rốt!`, 'shield_magic', 2.8);
         }
       }
       if (hpRatio <= 0.5 && !e.triggeredFlags.has('b2_sum')) {
         e.triggeredFlags.add('b2_sum');
-        for (let i = 0; i < 4; i++) this.spawnEnemy(0, e.lane, Math.max(0, e.progress - 0.02 - i * 0.01));
-        for (let i = 0; i < 3; i++) this.spawnEnemy(1, e.lane, Math.max(0, e.progress - 0.01 - i * 0.012));
-        this.broadcastBossSkill(e, 'CÒI TRIỆU HỒI', '4 Linh Cẩu + 3 Cáo Chớp xuất hiện!', 'summon', 2.5);
+        for (let i = 0; i < 6; i++) this.spawnEnemy(0, e.lane, Math.max(0, e.progress - 0.02 - i * 0.01));
+        for (let i = 0; i < 4; i++) this.spawnEnemy(1, e.lane, Math.max(0, e.progress - 0.01 - i * 0.012));
+        this.broadcastBossSkill(e, 'CÒI TRIỆU HỒI', '6 Linh Cẩu + 4 Cáo Chớp xuất hiện!', 'summon', 2.8);
       }
       e.bossSkillCd1 -= dt;
       if (e.bossSkillCd1 <= 0) {
         e.bossSkillCd1 = 12;
-        const targetTower = this.findHighestDpsTowerNear(e.gx, e.gz, 6.5);
+        e.ramTimer = 0.85; // Short shadow-step dash slips past blocker while throwing net!
+        this.knockbackNearbyMelee(e, 2.8, 1.5, 45, false);
+        const targetTower = this.findHighestDpsTowerNear(e.gx, e.gz, 7.0);
         if (targetTower) {
           targetTower.lockReason = 0;
           targetTower.lockTimer = 5.0;
           const s = BUILD_SLOTS[targetTower.slotIdx];
-          this.broadcastBossSkill(e, 'BẮN LƯỚI BẮT THÚ', `Khóa ${TOWER_DEFS[targetTower.type].shortName} 5s — Giải bằng Sync Ult!`, 'net', 1.6, s.gx, s.gz);
+          this.broadcastBossSkill(e, 'BẮN LƯỚI BẮT THÚ', `Khóa ${TOWER_DEFS[targetTower.type].shortName} 5s & hất cận chiến!`, 'net', 1.8, s.gx, s.gz);
         }
       }
     }
@@ -1306,35 +1408,35 @@ export class Simulation {
     if (e.bossNum === 3) {
       if (hpRatio <= 0.75 && !e.triggeredFlags.has('b3_p1')) {
         e.triggeredFlags.add('b3_p1');
-        const sh = getScaledBossShield(def?.physShieldBase ?? 4000, false, this.isSolo);
+        const sh = getScaledBossShield(def?.physShieldBase ?? 12000, false, this.isSolo);
         e.shieldPhys = sh;
         e.shieldPhysMax = sh;
         e.shieldMagic = 0;
-        e.shieldTimer = 15;
-        this.broadcastBossSkill(e, 'PHASE 1: GIÁP LÒ HƠI', `Khiên Giáp ${sh} — Dồn STPT!`, 'shield_phys', 3.0);
+        e.shieldTimer = 16;
+        this.broadcastBossSkill(e, 'PHASE 1: GIÁP LÒ HƠI', `Khiên Giáp ${sh} — Dồn STPT!`, 'shield_phys', 3.4);
       }
       if (hpRatio <= 0.35 && !e.triggeredFlags.has('b3_p2')) {
         e.triggeredFlags.add('b3_p2');
-        const sh = getScaledBossShield(def?.magicShieldBase ?? 4000, false, this.isSolo);
+        const sh = getScaledBossShield(def?.magicShieldBase ?? 12000, false, this.isSolo);
         e.shieldMagic = sh;
         e.shieldMagicMax = sh;
         e.shieldPhys = 0;
-        e.shieldTimer = 15;
-        this.broadcastBossSkill(e, 'PHASE 2: QUÁ NHIỆT TỪ TRƯỜNG', `Khiên Phép ${sh} — Dồn STVL!`, 'shield_magic', 3.0);
+        e.shieldTimer = 16;
+        this.broadcastBossSkill(e, 'PHASE 2: QUÁ NHIỆT TỪ TRƯỜNG', `Khiên Phép ${sh} — Dồn STVL!`, 'shield_magic', 3.4);
       }
       e.bossSkillCd1 -= dt;
       if (e.bossSkillCd1 <= 0) {
         e.bossSkillCd1 = 14;
         e.ramTimer = 2.0;
-        this.knockbackNearbyMelee(e, 2.8, 2.0, 60, true);
+        this.knockbackNearbyMelee(e, 3.0, 2.0, 75, true);
         for (const t of this.towers.values()) {
           const s = BUILD_SLOTS[t.slotIdx];
-          if (gridDist(s, { gx: e.gx, gz: e.gz }) <= 3.0 && t.lockReason === null) {
+          if (gridDistSq(s.gx, s.gz, e.gx, e.gz) <= 10.24 && t.lockReason === null) {
             t.lockReason = 2;
             t.lockTimer = 4.0;
           }
         }
-        this.broadcastBossSkill(e, 'TRAIN RAM & KHÓI MÙ', 'Tăng tốc 2x! Chỉ Trâu 3A+ chặn được!', 'ram', 3.0);
+        this.broadcastBossSkill(e, 'TRAIN RAM & KHÓI MÙ', 'Tăng tốc 2x! Chỉ Trâu 3A+ chặn được!', 'ram', 3.2);
       }
     }
 
@@ -1342,24 +1444,24 @@ export class Simulation {
       for (const [flag, thr] of [['b4_d1', 0.7], ['b4_d2', 0.3]] as const) {
         if (hpRatio <= thr && !e.triggeredFlags.has(flag)) {
           e.triggeredFlags.add(flag);
-          const sh = getScaledBossShield(def?.physShieldBase ?? 5200, true, this.isSolo);
+          const sh = getScaledBossShield(def?.physShieldBase ?? 26000, true, this.isSolo);
           e.shieldPhys = sh;
           e.shieldPhysMax = sh;
           e.shieldMagic = sh;
           e.shieldMagicMax = sh;
           e.dualShieldActive = true;
-          e.shieldTimer = 22;
-          this.broadcastBossSkill(e, 'KHIÊN SONG HỆ', 'Phá CẢ 2 Khiên Giáp + Phép! Dùng Sync Ultimate!', 'shield_dual', 3.2);
+          e.shieldTimer = 24;
+          this.broadcastBossSkill(e, 'KHIÊN SONG HỆ', `Song Khiên ${sh} — Phá bằng STVL+STPT & Sync Ult!`, 'shield_dual', 3.8);
         }
       }
       if (hpRatio <= 0.5 && !e.triggeredFlags.has('b4_sum')) {
         e.triggeredFlags.add('b4_sum');
-        for (let i = 0; i < 2; i++) {
+        for (let i = 0; i < 3; i++) {
           this.spawnEnemy(2, 0, Math.max(0, e.progress - 0.02 - i * 0.01));
           this.spawnEnemy(3, 1, Math.max(0, e.progress - 0.02 - i * 0.01));
-          this.spawnEnemy(5, i === 0 ? 0 : 1, Math.max(0, e.progress - 0.01));
+          this.spawnEnemy(5, i % 2 === 0 ? 0 : 1, Math.max(0, e.progress - 0.01));
         }
-        this.broadcastBossSkill(e, 'TRIỆU HỒI TINH NHUỆ', '2 Gấu Trắng + 2 Đại Bàng + 2 Hổ!', 'summon', 3.0);
+        this.broadcastBossSkill(e, 'TRIỆU HỒI TINH NHUỆ', '3 Gấu Trắng + 3 Đại Bàng + 3 Hổ!', 'summon', 3.2);
       }
       e.bossSkillCd1 -= dt;
       if (e.bossSkillCd1 <= 0) {
@@ -1372,13 +1474,13 @@ export class Simulation {
             t.lockTimer = 6.0;
           }
         }
-        this.broadcastBossSkill(e, 'TIA ĐÓNG BĂNG DRONE', 'Đóng băng 2 tháp 6s — Giải bằng Sync Ult!', 'freeze', 3.0);
+        this.broadcastBossSkill(e, 'TIA ĐÓNG BĂNG DRONE', 'Đóng băng 2 tháp 6s — Giải bằng Sync Ult!', 'freeze', 3.4);
       }
       e.bossSkillCd2 -= dt;
       if (e.bossSkillCd2 <= 0) {
         e.bossSkillCd2 = 16;
-        this.knockbackNearbyMelee(e, 3.2, 1.5, 110, false);
-        this.broadcastBossSkill(e, 'CHẤN ĐỘNG TITAN', '110 ST lan & choáng cận chiến 1.5s!', 'quake', 3.2);
+        this.knockbackNearbyMelee(e, 3.6, 1.5, 130, false);
+        this.broadcastBossSkill(e, 'CHẤN ĐỘNG TITAN', '130 ST lan & choáng cận chiến 1.5s!', 'quake', 3.6);
       }
     }
   }
@@ -1390,14 +1492,19 @@ export class Simulation {
     rawDmg: number,
     respectBuffaloImmunity: boolean,
   ): void {
+    const rSq = radius * radius;
     for (const u of this.meleeUnits) {
       if (u.respawnTimer > 0 || u.hp <= 0) continue;
-      if (gridDist({ gx: u.gx, gz: u.gz }, { gx: boss.gx, gz: boss.gz }) > radius) continue;
+      if (gridDistSq(u.gx, u.gz, boss.gx, boss.gz) > rSq) continue;
       const t = this.towers.get(u.slotIdx);
-      const isBuffA = t && t.type === 'barracks' && (t.level === '3A' || t.level === '4A' || t.level === '5A');
+      const isBuffA =
+        t &&
+        t.type === 'barracks' &&
+        (t.level === '3A' || t.level === '4A' || t.level === '5A' || t.level === '6A');
       if (respectBuffaloImmunity && isBuffA && u.immuneCd <= 0) {
-        u.immuneCd = t.level === '5A' ? 7.0 : t.level === '4A' ? 9.0 : 12.0;
+        u.immuneCd = t.level === '6A' ? 5.5 : t.level === '5A' ? 7.0 : t.level === '4A' ? 9.0 : 12.0;
         if (boss.ramTimer > 0) boss.ramTimer = 0;
+        this.vfxQueue.push({ k: 'shield_block', x: u.gx, z: u.gz, r: 2.0, color: 0xfacc15 });
         continue;
       }
       u.stunTimer = Math.max(u.stunTimer, stunSec);
@@ -1408,11 +1515,12 @@ export class Simulation {
   }
 
   private findHighestDpsTowerNear(gx: number, gz: number, radius: number): SimTower | null {
+    const rSq = radius * radius;
     let best: SimTower | null = null;
     for (const t of this.towers.values()) {
       if (t.type === 'farm' || t.type === 'barracks') continue;
       const s = BUILD_SLOTS[t.slotIdx];
-      if (gridDist(s, { gx, gz }) > radius) continue;
+      if (gridDistSq(s.gx, s.gz, gx, gz) > rSq) continue;
       if (!best || t.totalDmg > best.totalDmg) best = t;
     }
     return best;
@@ -1469,7 +1577,7 @@ export class Simulation {
     triumphAlly: boolean;
     triumphPct: number;
   } {
-    let haste = 0;
+    let haste = t.mod === 'rapid' ? 0.22 : 0;
     let rangeMult = 1.0;
     let dmgAmp = 0;
     let triumphAlly = false;
@@ -1481,19 +1589,23 @@ export class Simulation {
       const os = BUILD_SLOTS[other.slotIdx];
       if (other.type === 'elephant') {
         const stats = TOWER_DEFS.elephant.levels[other.level];
-        if (gridDist(s, os) <= (stats.range ?? 3.5)) {
+        const rad = stats.range ?? 3.8;
+        if (gridDistSq(s.gx, s.gz, os.gx, os.gz) <= rad * rad) {
           const isAlly = this.isSolo ? other.type !== t.type : other.owner !== t.owner;
-          haste = Math.max(haste, isAlly ? (stats.hasteAlly ?? 0.25) : (stats.hasteSelf ?? 0.15));
+          const baseHaste = isAlly ? (stats.hasteAlly ?? 0.25) : (stats.hasteSelf ?? 0.15);
+          haste = Math.max(haste, baseHaste + (t.mod === 'rapid' ? 0.22 : 0));
           rangeMult = Math.max(rangeMult, 1 + (stats.rangeBuff ?? 0.08));
           dmgAmp = Math.max(dmgAmp, stats.dmgAmpAura ?? 0);
           if (isAlly) {
             triumphAlly = true;
-            if (other.level === '5A') triumphPct = 0.22;
+            if (other.level === '6A') triumphPct = 0.26;
+            else if (other.level === '5A') triumphPct = Math.max(triumphPct, 0.22);
           }
         }
-      } else if (other.type === 'chef' && other.level === '5B') {
-        if (gridDist(s, os) <= 4.2) {
-          dmgAmp = Math.max(dmgAmp, 0.1);
+      } else if (other.type === 'chef' && (other.level === '5B' || other.level === '6B')) {
+        const rad = other.level === '6B' ? 4.8 : 4.2;
+        if (gridDistSq(s.gx, s.gz, os.gx, os.gz) <= rad * rad) {
+          dmgAmp = Math.max(dmgAmp, other.level === '6B' ? 0.16 : 0.1);
         }
       }
     }
@@ -1501,8 +1613,8 @@ export class Simulation {
     return { haste, rangeMult, dmgAmp, triumphAlly, triumphPct };
   }
 
-  private hasSynergy(slotIdx: number, id: 'shatter' | 'conductive' | 'fortress' | 'triumph'): boolean {
-    return this.synergies.some((l) => l.id === id && (l.slotA === slotIdx || l.slotB === slotIdx));
+  private hasSynergy(slotIdx: number, bit: number): boolean {
+    return ((this.synergyMaskBySlot.get(slotIdx) ?? 0) & bit) !== 0;
   }
 
   private updateTowers(dt: number): void {
@@ -1515,12 +1627,13 @@ export class Simulation {
       // Farm
       if (t.type === 'farm') {
         const ocMult = getOverclockFarmMult(t.overclock);
+        const modSpeed = t.mod === 'rapid' ? 0.82 : 1.0;
         t.incomeTimer -= dt;
         if (t.incomeTimer <= 0) {
-          t.incomeTimer = stats.incomeInterval ?? 10;
-          const gain = Math.round((stats.incomeGold ?? 14) * ocMult);
+          t.incomeTimer = (stats.incomeInterval ?? 13) * modSpeed;
+          const gain = Math.round((stats.incomeGold ?? 10) * ocMult);
           this.players[t.owner - 1].gold += gain;
-          this.vfxQueue.push({ k: 'gold', x: slot.gx, z: slot.gz, val: gain });
+          this.vfxQueue.push({ k: 'farm_coins', x: slot.gx, z: slot.gz, val: gain });
           this.vfxQueue.push({ k: 'sfx', kind: 'farm_harvest' });
           if (!this.isSolo && stats.allyDividend && stats.allyDividend > 0) {
             const ally = this.players[t.owner === 1 ? 1 : 0];
@@ -1531,22 +1644,24 @@ export class Simulation {
         }
         const hps = (stats.healPerSec ?? 5) * ocMult;
         const hRad = stats.healRadius ?? 4.0;
+        const hRadSq = hRad * hRad;
         for (const u of this.meleeUnits) {
           if (u.respawnTimer <= 0 && u.hp > 0 && u.hp < u.maxHp) {
-            if (gridDist({ gx: u.gx, gz: u.gz }, slot) <= hRad) {
+            if (gridDistSq(u.gx, u.gz, slot.gx, slot.gz) <= hRadSq) {
               u.hp = Math.min(u.maxHp, u.hp + hps * dt);
             }
           }
         }
-        // Farm 5B Vitality Bloom every 4s
-        if (t.level === '5B') {
+        // Farm 5B/6B Vitality Bloom every 4s
+        if (t.level === '5B' || t.level === '6B') {
           t.bloomTimer -= dt;
           if (t.bloomTimer <= 0) {
             t.bloomTimer = 4.0;
+            const pulseHeal = t.level === '6B' ? 65 : 45;
             for (const u of this.meleeUnits) {
-              if (u.respawnTimer <= 0 && u.hp > 0 && gridDist({ gx: u.gx, gz: u.gz }, slot) <= hRad) {
-                u.hp = Math.min(u.maxHp, u.hp + 40);
-                this.vfxQueue.push({ k: 'heal', x: u.gx, z: u.gz, val: 40 });
+              if (u.respawnTimer <= 0 && u.hp > 0 && gridDistSq(u.gx, u.gz, slot.gx, slot.gz) <= hRadSq) {
+                u.hp = Math.min(u.maxHp, u.hp + pulseHeal);
+                this.vfxQueue.push({ k: 'heal_beam', x: slot.gx, z: slot.gz, x2: u.gx, z2: u.gz, val: pulseHeal });
               }
             }
           }
@@ -1561,17 +1676,19 @@ export class Simulation {
         const ocAps = getOverclockApsMult(t.overclock);
         const ocDmg = getOverclockDmgMult(t.overclock);
         const magicTech = getTechMagicDmgMult(this.players[t.owner - 1].tech.magic);
-        t.waveTimer -= dt * ocAps;
+        const rapidMult = t.mod === 'rapid' ? 1.22 : 1.0;
+        t.waveTimer -= dt * ocAps * rapidMult;
         if (t.waveTimer <= 0) {
-          t.waveTimer = stats.waveInterval ?? 5.0;
-          const rad = stats.range ?? 3.5;
-          const dmg = (stats.waveDmg ?? 12) * ocDmg * magicTech;
+          t.waveTimer = stats.waveInterval ?? 5.5;
+          const rad = stats.range ?? 3.8;
+          const radSq = rad * rad;
+          const dmg = (stats.waveDmg ?? 14) * ocDmg * magicTech;
           const kb = stats.knockbackDist ?? 1.0;
-          const isBBranch = t.level === '3B' || t.level === '4B' || t.level === '5B';
+          const isBBranch = t.level.endsWith('B');
           let hitAny = false;
           for (const e of this.enemies) {
             if (e.hp <= 0) continue;
-            if (gridDist({ gx: e.gx, gz: e.gz }, slot) <= rad) {
+            if (gridDistSq(e.gx, e.gz, slot.gx, slot.gz) <= radSq) {
               hitAny = true;
               this.dealDamage(e, dmg, 'magic', t.slotIdx, false);
               if (!e.isBoss) {
@@ -1582,18 +1699,20 @@ export class Simulation {
                 e.gz = np.gz;
                 if (isBBranch) e.lionBuffTimer = 0;
                 if (t.level === '5B') e.stunTimer = Math.max(e.stunTimer, 0.7);
+                else if (t.level === '6B') e.stunTimer = Math.max(e.stunTimer, 1.0);
               } else if (isBBranch) {
-                const cdAdd = t.level === '5B' ? 3.0 : t.level === '4B' ? 2.5 : 2.0;
-                e.bossSkillCd1 = Math.min(e.bossSkillCd1 + cdAdd, 22);
-                e.bossSkillCd2 = Math.min(e.bossSkillCd2 + cdAdd, 24);
+                const cdAdd = t.level === '6B' ? 3.5 : t.level === '5B' ? 3.0 : t.level === '4B' ? 2.5 : 2.0;
+                e.bossSkillCd1 = Math.min(e.bossSkillCd1 + cdAdd, 24);
+                e.bossSkillCd2 = Math.min(e.bossSkillCd2 + cdAdd, 26);
               }
-              if (t.level === '5B') {
-                e.sonicVulnTimer = Math.max(e.sonicVulnTimer, 3.5);
+              if (t.level === '5B' || t.level === '6B') {
+                e.sonicVulnTimer = Math.max(e.sonicVulnTimer, t.level === '6B' ? 4.0 : 3.5);
+                e.sonicVulnMult = Math.max(e.sonicVulnMult, t.level === '6B' ? 1.28 : 1.2);
               }
             }
           }
           if (hitAny) {
-            this.vfxQueue.push({ k: 'sonic', x: slot.gx, z: slot.gz, r: rad, color: 0x22d3ee });
+            this.vfxQueue.push({ k: 'sonic', x: slot.gx, z: slot.gz, r: rad, color: 0x22d3ee, val: 3 });
             this.vfxQueue.push({ k: 'tower_fire', slotIdx: t.slotIdx, kind: 'elephant' });
           }
         }
@@ -1602,9 +1721,9 @@ export class Simulation {
 
       // Attacking towers
       const buffs = this.getTowerBuffs(t);
-      const effRange = (stats.range ?? 4.5) * buffs.rangeMult;
-      const isBunnyB = t.type === 'bunny' && (t.level === '3B' || t.level === '4B' || t.level === '5B');
-      const maxRampStacks = t.level === '5B' ? 10 : t.level === '4B' ? 9 : 8;
+      const effRange = (stats.range ?? 4.6) * buffs.rangeMult;
+      const isBunnyB = t.type === 'bunny' && t.level.endsWith('B');
+      const maxRampStacks = t.level === '6B' ? 12 : t.level === '5B' ? 10 : t.level === '4B' ? 9 : 8;
       const rampBonus = isBunnyB ? Math.min(maxRampStacks * 0.05, t.rampStacks * 0.05) : 0;
       const ocApsBonus = getOverclockApsMult(t.overclock) - 1;
       const effAps = calcEffectiveAPS(stats.aps ?? 1.0, buffs.haste + rampBonus + ocApsBonus);
@@ -1647,51 +1766,83 @@ export class Simulation {
 
       // Bunny
       if (t.type === 'bunny') {
-        const isA = t.level === '3A' || t.level === '4A' || t.level === '5A';
+        const isA = t.level.endsWith('A');
         const isCritShot = isA && t.shotCount % 3 === 0;
         let dmg = rawDmg;
         if (isCritShot) {
           const shred = stats.armorShred ?? 0.35;
-          const dur = t.level === '5A' ? 5.0 : t.level === '4A' ? 4.5 : 4.0;
+          const dur = t.level === '6A' ? 5.5 : t.level === '5A' ? 5.0 : t.level === '4A' ? 4.5 : 4.0;
           target.armorShredPct = Math.max(target.armorShredPct, shred);
           target.armorShredTimer = Math.max(target.armorShredTimer, dur);
           if (target.isBoss || target.mr >= 80) {
-            dmg *= t.level === '5A' ? 2.5 : t.level === '4A' ? 2.3 : 2.2;
+            dmg *= t.level === '6A' ? 2.8 : t.level === '5A' ? 2.5 : t.level === '4A' ? 2.35 : 2.2;
+          }
+          if (t.level === '6A' && target.isBoss && target.shieldMagic > 0) {
+            dmg *= 1.25;
           }
           this.vfxQueue.push({ k: 'sfx', kind: 'sniper_crit' });
+          this.vfxQueue.push({
+            k: 'beam',
+            x: slot.gx,
+            z: slot.gz,
+            x2: target.gx,
+            z2: target.gz,
+            color: t.level === '6A' ? 0xfef08a : 0xf97316,
+            r: t.level === '6A' ? 0.34 : 0.24,
+          });
         } else if (isBunnyB && t.level === '4B' && t.shotCount % 6 === 0) {
           dmg *= 1.35;
         }
         this.applyTowerHit(t, target, dmg, 'phys', hasTriumphTrue, triumphPct);
 
-        // Bunny 5A pierces 2 extra enemies + explosive crit
-        if (t.level === '5A') {
+        // Bunny 5A (2 pierce) / 6A (4 pierce rail-carrot)
+        if (t.level === '5A' || t.level === '6A') {
+          const maxPierce = t.level === '6A' ? 4 : 2;
+          const pierceMult = t.level === '6A' ? 0.8 : 0.7;
+          const pRadSq = t.level === '6A' ? 9.0 : 5.76;
           let pierced = 0;
           for (const extra of this.enemies) {
-            if (pierced >= 2 || extra.id === target.id || extra.hp <= 0) continue;
-            if (gridDist({ gx: extra.gx, gz: extra.gz }, { gx: target.gx, gz: target.gz }) <= 2.4) {
-              this.dealDamage(extra, dmg * 0.7, 'phys', t.slotIdx, false);
+            if (pierced >= maxPierce || extra.id === target.id || extra.hp <= 0) continue;
+            if (gridDistSq(extra.gx, extra.gz, target.gx, target.gz) <= pRadSq) {
+              this.dealDamage(extra, dmg * pierceMult, 'phys', t.slotIdx, false);
+              if (t.level === '6A') {
+                this.vfxQueue.push({
+                  k: 'beam',
+                  x: target.gx,
+                  z: target.gz,
+                  x2: extra.gx,
+                  z2: extra.gz,
+                  color: 0xfacc15,
+                  r: 0.18,
+                });
+              }
               pierced++;
             }
           }
           if (isCritShot) {
-            this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: 1.6, color: 0xfacc15 });
+            const boomR = t.level === '6A' ? 2.2 : 1.8;
+            const boomRSq = boomR * boomR;
+            this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: boomR, color: 0xfacc15 });
             for (const other of this.enemies) {
-              if (other.id !== target.id && other.hp > 0 && gridDist({ gx: other.gx, gz: other.gz }, { gx: target.gx, gz: target.gz }) <= 1.6) {
+              if (other.id !== target.id && other.hp > 0 && gridDistSq(other.gx, other.gz, target.gx, target.gz) <= boomRSq) {
                 this.dealDamage(other, dmg * 0.45, 'phys', t.slotIdx, false);
               }
             }
           }
         }
 
-        // Bunny 5B homing Carrot Rocket every 3rd shot
-        if (t.level === '5B' && t.shotCount % 3 === 0) {
-          this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: 1.4, color: 0xf97316 });
+        // Bunny 5B (every 3rd) / 6B (every 2nd) Carrot Rocket
+        if ((t.level === '5B' && t.shotCount % 3 === 0) || (t.level === '6B' && t.shotCount % 2 === 0)) {
+          const rBoom = t.level === '6B' ? 1.9 : 1.6;
+          const rBoomSq = rBoom * rBoom;
+          const rMult = t.level === '6B' ? 1.55 : 1.4;
+          const shBonus = t.level === '6B' ? 1.4 : 1.25;
+          this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: rBoom, color: 0xf97316 });
           for (const other of this.enemies) {
             if (other.hp <= 0) continue;
-            if (gridDist({ gx: other.gx, gz: other.gz }, { gx: target.gx, gz: target.gz }) <= 1.4) {
-              const sm = other.isBoss && other.shieldMagic > 0 ? 1.25 : 1.0;
-              this.dealDamage(other, rawDmg * 1.4 * sm, 'phys', t.slotIdx, false);
+            if (gridDistSq(other.gx, other.gz, target.gx, target.gz) <= rBoomSq) {
+              const sm = other.isBoss && other.shieldMagic > 0 ? shBonus : 1.0;
+              this.dealDamage(other, rawDmg * rMult * sm, 'phys', t.slotIdx, false);
             }
           }
         }
@@ -1708,9 +1859,10 @@ export class Simulation {
 
       // Squirrel
       else if (t.type === 'squirrel') {
-        const splash = stats.splashRadius ?? 1.8;
-        const isA = t.level === '3A' || t.level === '4A' || t.level === '5A';
-        const isB = t.level === '3B' || t.level === '4B' || t.level === '5B';
+        const splash = stats.splashRadius ?? 2.0;
+        const splashSq = splash * splash;
+        const isA = t.level.endsWith('A');
+        const isB = t.level.endsWith('B');
         this.vfxQueue.push({
           k: 'proj',
           x: slot.gx,
@@ -1719,62 +1871,77 @@ export class Simulation {
           z2: target.gz,
           kind: isA ? 'pumpkin' : 'cannonball',
         });
-        this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: splash, color: 0xf97316 });
-        this.vfxQueue.push({ k: 'scorch', x: target.gx, z: target.gz, r: splash * 0.75 });
+        this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: splash, color: t.level === '6A' ? 0xf59e0b : 0xf97316 });
+        this.vfxQueue.push({ k: 'scorch', x: target.gx, z: target.gz, r: splash * 0.85 });
         for (const e of this.enemies) {
           if (e.hp <= 0) continue;
-          if (gridDist({ gx: e.gx, gz: e.gz }, { gx: target.gx, gz: target.gz }) <= splash) {
+          if (gridDistSq(e.gx, e.gz, target.gx, target.gz) <= splashSq) {
             if (isB) {
               const shred = stats.armorShred ?? 0.25;
-              const dur = t.level === '5B' ? 6.0 : t.level === '4B' ? 5.5 : 5.0;
+              const dur = t.level === '6B' ? 6.5 : t.level === '5B' ? 6.0 : t.level === '4B' ? 5.5 : 5.0;
               e.armorShredPct = Math.max(e.armorShredPct, shred);
               e.armorShredTimer = Math.max(e.armorShredTimer, dur);
             }
             const shieldBonus =
-              t.level === '5B' ? 1.6 : t.level === '4B' ? 1.45 : t.level === '3B' ? 1.35 : 1.0;
+              t.level === '6B'
+                ? 1.75
+                : t.level === '5B'
+                  ? 1.6
+                  : t.level === '4B'
+                    ? 1.45
+                    : t.level === '3B'
+                      ? 1.35
+                      : 1.0;
             const shieldMult = isB && e.isBoss && e.shieldMagic > 0 ? shieldBonus : 1.0;
             this.applyTowerHit(t, e, rawDmg * shieldMult, 'phys', hasTriumphTrue && e.id === target.id, triumphPct);
-            if (t.level === '5B' && t.shotCount % 3 === 0 && e.hp > 0) {
+            const execTrig =
+              (t.level === '5B' && t.shotCount % 3 === 0) || (t.level === '6B' && t.shotCount % 2 === 0);
+            if (execTrig && e.hp > 0) {
               const missing = Math.max(0, e.maxHp - e.hp);
-              const execDmg = Math.min(e.isBoss ? 320 : 999, missing * 0.08);
+              const pct = t.level === '6B' ? 0.1 : 0.08;
+              const cap = t.level === '6B' ? 620 : 380;
+              const execDmg = Math.min(e.isBoss ? cap : 1400, missing * pct);
               if (execDmg > 0) this.dealDamage(e, execDmg, 'true', t.slotIdx, false);
             }
             if (isA && !e.isBoss) {
-              const stunDur = t.level === '5A' ? 0.9 : t.level === '4A' ? 0.75 : 0.6;
+              const stunDur = t.level === '6A' ? 1.1 : t.level === '5A' ? 0.9 : t.level === '4A' ? 0.75 : 0.6;
               e.stunTimer = Math.max(e.stunTimer, stunDur);
             }
           }
         }
-        // Cluster mini-bombs (3A=3, 4A=4, 5A=5)
+        // Cluster mini-bombs (3A=3, 4A=4, 5A=5, 6A=6)
         if (isA) {
           const cnt = stats.clusterCount ?? 3;
-          const bDmg = (stats.clusterDmg ?? 40) * techDmgMult * ocDmgMult;
+          const bDmg = (stats.clusterDmg ?? 46) * techDmgMult * ocDmgMult;
+          const bRad = t.level === '6A' ? 1.45 : 1.2;
+          const bRadSq = bRad * bRad;
           for (let b = 0; b < cnt; b++) {
             const ang = (b * Math.PI * 2) / cnt + t.shotCount * 0.4;
-            const bx = target.gx + Math.cos(ang) * 1.15;
-            const bz = target.gz + Math.sin(ang) * 1.15;
-            this.vfxQueue.push({ k: 'boom', x: bx, z: bz, r: 0.95, color: 0xfbbf24 });
+            const bx = target.gx + Math.cos(ang) * 1.3;
+            const bz = target.gz + Math.sin(ang) * 1.3;
+            this.vfxQueue.push({ k: 'boom', x: bx, z: bz, r: bRad, color: 0xfacc15 });
             for (const e of this.enemies) {
-              if (e.hp > 0 && gridDist({ gx: e.gx, gz: e.gz }, { gx: bx, gz: bz }) <= 1.15) {
+              if (e.hp > 0 && gridDistSq(e.gx, e.gz, bx, bz) <= bRadSq) {
                 this.dealDamage(e, bDmg, 'phys', t.slotIdx, false);
               }
             }
           }
-          if (t.level === '5A') {
-            if (this.puddles.length >= 14) this.puddles.shift();
+          if (t.level === '5A' || t.level === '6A') {
+            if (this.puddles.length >= 16) this.puddles.shift();
             this.puddles.push({
               id: this.nextId++,
               gx: target.gx,
               gz: target.gz,
-              radius: 2.0,
+              radius: t.level === '6A' ? 2.8 : 2.1,
               kind: 3,
-              slowPct: 0.25,
+              slowPct: t.level === '6A' ? 0.35 : 0.25,
               dmgReduce: 0,
-              burnDps: 35 * techDmgMult * ocDmgMult,
+              burnDps: (t.level === '6A' ? 75 : 42) * techDmgMult * ocDmgMult,
               burnType: 'phys',
               spicyMult: 1.0,
               stripDual: false,
-              timeLeft: 2.5,
+              stripDualPct: 0,
+              timeLeft: t.level === '6A' ? 3.2 : 2.5,
               ownerSlotIdx: t.slotIdx,
             });
           }
@@ -1783,57 +1950,71 @@ export class Simulation {
 
       // Unicorn
       else if (t.type === 'unicorn') {
-        const isB = t.level === '3B' || t.level === '4B' || t.level === '5B';
+        const isB = t.level.endsWith('B');
         if (isB) {
-          const splash = stats.splashRadius ?? 1.2;
-          const shieldBonus = t.level === '5B' ? 1.6 : t.level === '4B' ? 1.45 : 1.3;
-          const burnPct = t.level === '5B' ? 0.035 : t.level === '4B' ? 0.03 : 0.025;
-          const bossCap = (stats.burnCapBoss ?? 65) * techDmgMult * ocDmgMult;
-          const burnDur = t.level === '5B' ? 4.0 : 3.0;
+          const splash = stats.splashRadius ?? 1.4;
+          const splashSq = splash * splash;
+          const shieldBonus =
+            t.level === '6B' ? 1.8 : t.level === '5B' ? 1.6 : t.level === '4B' ? 1.45 : 1.3;
+          const burnPct = t.level === '6B' ? 0.042 : t.level === '5B' ? 0.035 : t.level === '4B' ? 0.03 : 0.025;
+          const bossCap = (stats.burnCapBoss ?? 80) * techDmgMult * ocDmgMult;
+          const burnDur = t.level === '6B' ? 4.5 : t.level === '5B' ? 4.0 : 3.0;
+          this.vfxQueue.push({
+            k: 'proj',
+            x: slot.gx,
+            z: slot.gz,
+            x2: target.gx,
+            z2: target.gz,
+            kind: 'emerald_orb',
+          });
           this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: splash, color: 0x22c55e });
           for (const e of this.enemies) {
             if (e.hp <= 0) continue;
-            if (gridDist({ gx: e.gx, gz: e.gz }, { gx: target.gx, gz: target.gz }) <= splash) {
+            if (gridDistSq(e.gx, e.gz, target.gx, target.gz) <= splashSq) {
               const shieldMult = e.isBoss && e.shieldPhys > 0 ? shieldBonus : 1.0;
               this.applyTowerHit(t, e, rawDmg * shieldMult, 'magic', hasTriumphTrue && e.id === target.id, triumphPct);
-              const burn = Math.min(e.isBoss ? bossCap : 999, e.maxHp * burnPct);
+              const burn = Math.min(e.isBoss ? bossCap : 1400, e.maxHp * burnPct);
               e.burnDps = Math.max(e.burnDps, burn);
               e.burnTimer = Math.max(e.burnTimer, burnDur);
               e.burnSourceSlot = t.slotIdx;
             }
           }
-          // Solar Nova every 3rd shot for 5B
-          if (t.level === '5B' && t.shotCount % 3 === 0) {
-            this.vfxQueue.push({ k: 'sonic', x: target.gx, z: target.gz, r: 2.5, color: 0x4ade80 });
+          // Solar Nova (5B every 3rd, 6B every 2nd)
+          const novaTrig =
+            (t.level === '5B' && t.shotCount % 3 === 0) || (t.level === '6B' && t.shotCount % 2 === 0);
+          if (novaTrig) {
+            const nr = t.level === '6B' ? 2.9 : 2.5;
+            const nrSq = nr * nr;
+            this.vfxQueue.push({ k: 'sonic', x: target.gx, z: target.gz, r: nr, color: 0x4ade80, val: 2 });
             for (const e of this.enemies) {
-              if (e.hp > 0 && gridDist({ gx: e.gx, gz: e.gz }, { gx: target.gx, gz: target.gz }) <= 2.5) {
-                this.dealDamage(e, 120 * techDmgMult * ocDmgMult, 'magic', t.slotIdx, false);
-                this.dealDamage(e, 60 * ocDmgMult, 'true', t.slotIdx, false);
+              if (e.hp > 0 && gridDistSq(e.gx, e.gz, target.gx, target.gz) <= nrSq) {
+                this.dealDamage(e, (t.level === '6B' ? 220 : 145) * techDmgMult * ocDmgMult, 'magic', t.slotIdx, false);
+                this.dealDamage(e, (t.level === '6B' ? 130 : 80) * ocDmgMult, 'true', t.slotIdx, false);
               }
             }
           }
         } else {
-          const isA = t.level === '3A' || t.level === '4A' || t.level === '5A';
+          const isA = t.level.endsWith('A');
           const isConductive =
-            target.slowTimer > 0 && this.hasSynergy(t.slotIdx, 'conductive');
+            target.slowTimer > 0 && this.hasSynergy(t.slotIdx, 1 << 1);
           const jumps = (stats.chainTargets ?? 3) + (isConductive ? 2 : 0);
           const decay = stats.chainDecay ?? 0.15;
           const mult = isConductive ? 1.2 : 1.0;
-          const hitSet = new Set<number>();
+          this.hitIdSet.clear();
           let cur: SimEnemy | null = target;
           let prevX = slot.gx;
           let prevZ = slot.gz;
           let curDmg = rawDmg * mult;
 
           for (let j = 0; j < jumps && cur; j++) {
-            hitSet.add(cur.id);
+            this.hitIdSet.add(cur.id);
             this.vfxQueue.push({
               k: 'chain',
               x: prevX,
               z: prevZ,
               x2: cur.gx,
               z2: cur.gz,
-              color: isConductive ? 0xe879f9 : 0xa855f7,
+              color: isConductive ? 0xe879f9 : t.level === '6A' ? 0x38bdf8 : 0xa855f7,
             });
             this.applyTowerHit(t, cur, curDmg, 'magic', hasTriumphTrue && j === 0, triumphPct);
             if (isA) {
@@ -1843,29 +2024,29 @@ export class Simulation {
             prevZ = cur.gz;
             curDmg *= 1 - decay;
             let next: SimEnemy | null = null;
-            let bestDist = 3.2;
+            let bestDistSq = 12.25; // 3.5 cells
             for (const cand of this.enemies) {
-              if (cand.hp <= 0 || hitSet.has(cand.id)) continue;
-              const d = gridDist({ gx: prevX, gz: prevZ }, { gx: cand.gx, gz: cand.gz });
-              if (d <= bestDist) {
-                bestDist = d;
+              if (cand.hp <= 0 || this.hitIdSet.has(cand.id)) continue;
+              const dSq = gridDistSq(prevX, prevZ, cand.gx, cand.gz);
+              if (dSq <= bestDistSq) {
+                bestDistSq = dSq;
                 next = cand;
               }
             }
             cur = next;
           }
 
-          // Unicorn 5A calls Sky Thunderbolt every 4th shot!
+          // Unicorn 5A (1 skybolt/4 shots) / 6A (3 skybolt storm/3 shots!)
           if (t.level === '5A' && t.shotCount % 4 === 0) {
             const boltTarget = this.pickTarget(slot, effRange + 1.0, 'high_hp') ?? target;
-            this.vfxQueue.push({ k: 'bolt_sky', x: boltTarget.gx, z: boltTarget.gz, r: 2.2 });
-            this.vfxQueue.push({ k: 'boom', x: boltTarget.gx, z: boltTarget.gz, r: 2.2, color: 0xe879f9 });
-            const boltRaw = 220 * techDmgMult * ocDmgMult;
-            for (const e of this.enemies) {
-              if (e.hp > 0 && gridDist({ gx: e.gx, gz: e.gz }, { gx: boltTarget.gx, gz: boltTarget.gz }) <= 2.2) {
-                const sm = e.isBoss && e.shieldPhys > 0 ? 1.45 : 1.0;
-                this.dealDamage(e, boltRaw * sm, 'magic', t.slotIdx, false);
-                if (!e.isBoss) e.stunTimer = Math.max(e.stunTimer, 1.0);
+            this.strikeSkyBolt(t, boltTarget.gx, boltTarget.gz, 2.4, 250 * techDmgMult * ocDmgMult, 1.45);
+          } else if (t.level === '6A' && t.shotCount % 3 === 0) {
+            let strikes = 0;
+            for (const cand of this.enemies) {
+              if (strikes >= 3 || cand.hp <= 0) continue;
+              if (gridDistSq(cand.gx, cand.gz, slot.gx, slot.gz) <= (effRange + 1.6) * (effRange + 1.6)) {
+                this.strikeSkyBolt(t, cand.gx, cand.gz, 2.6, 310 * techDmgMult * ocDmgMult, 1.65);
+                strikes++;
               }
             }
           }
@@ -1874,12 +2055,13 @@ export class Simulation {
 
       // Deer
       else if (t.type === 'deer') {
-        const splash = stats.splashRadius ?? 1.6;
+        const splash = stats.splashRadius ?? 1.8;
+        const splashSq = splash * splash;
         const slowPct = stats.slowPct ?? 0.3;
         const slowDur = stats.slowDur ?? 2.5;
-        const isA = t.level === '3A' || t.level === '4A' || t.level === '5A';
-        const isB = t.level === '3B' || t.level === '4B' || t.level === '5B';
-        const freezeThreshold = t.level === '3A' ? 4 : 3;
+        const isA = t.level.endsWith('A');
+        const isB = t.level.endsWith('B');
+        const freezeThreshold = t.level === '6A' ? 2 : t.level === '3A' ? 4 : 3;
         this.vfxQueue.push({
           k: 'proj',
           x: slot.gx,
@@ -1891,10 +2073,12 @@ export class Simulation {
         this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: splash, color: 0x38bdf8 });
         for (const e of this.enemies) {
           if (e.hp <= 0) continue;
-          if (gridDist({ gx: e.gx, gz: e.gz }, { gx: target.gx, gz: target.gz }) <= splash) {
+          if (gridDistSq(e.gx, e.gz, target.gx, target.gz) <= splashSq) {
             let hitDmg = rawDmg;
-            if (t.level === '5B') {
-              hitDmg += Math.min(e.isBoss ? 110 : 999, e.maxHp * 0.03) * ocDmgMult;
+            if (t.level === '5B' || t.level === '6B') {
+              const pct = t.level === '6B' ? 0.035 : 0.03;
+              const cap = t.level === '6B' ? 220 : 140;
+              hitDmg += Math.min(e.isBoss ? cap : 1200, e.maxHp * pct) * ocDmgMult;
             }
             this.applyTowerHit(t, e, hitDmg, 'magic', hasTriumphTrue && e.id === target.id, triumphPct);
             e.slowPct = Math.max(e.slowPct, slowPct);
@@ -1904,30 +2088,34 @@ export class Simulation {
               if (e.freezeStacks >= freezeThreshold) {
                 e.freezeStacks = 0;
                 if (e.isBoss) {
-                  e.slowPct = Math.max(e.slowPct, 0.35);
-                  e.slowTimer = Math.max(e.slowTimer, 3.0);
-                  e.freezeVulnTimer = Math.max(e.freezeVulnTimer, t.level === '5A' ? 4.0 : t.level === '4A' ? 3.5 : 3.0);
-                  e.freezeVulnMult = Math.max(e.freezeVulnMult, t.level === '5A' ? 1.3 : t.level === '4A' ? 1.25 : 1.2);
+                  e.slowPct = Math.max(e.slowPct, 0.38);
+                  e.slowTimer = Math.max(e.slowTimer, 3.2);
+                  e.freezeVulnTimer = Math.max(e.freezeVulnTimer, t.level === '6A' ? 4.5 : t.level === '5A' ? 4.0 : t.level === '4A' ? 3.5 : 3.0);
+                  e.freezeVulnMult = Math.max(e.freezeVulnMult, t.level === '6A' ? 1.36 : t.level === '5A' ? 1.3 : t.level === '4A' ? 1.25 : 1.2);
                 } else {
-                  e.freezeTimer = Math.max(e.freezeTimer, t.level === '5A' ? 2.6 : t.level === '4A' ? 2.3 : 2.0);
+                  e.freezeTimer = Math.max(e.freezeTimer, t.level === '6A' ? 3.0 : t.level === '5A' ? 2.6 : t.level === '4A' ? 2.3 : 2.0);
                 }
                 this.vfxQueue.push({ k: 'sfx', kind: 'ice_shatter' });
-                if (t.level === '5A') {
-                  this.vfxQueue.push({ k: 'sonic', x: e.gx, z: e.gz, r: 2.4, color: 0x7dd3fc });
+                if (t.level === '5A' || t.level === '6A') {
+                  const sRad = t.level === '6A' ? 2.9 : 2.6;
+                  const sRadSq = sRad * sRad;
+                  const sDmg = (t.level === '6A' ? 220 : 165) * techDmgMult * ocDmgMult;
+                  this.vfxQueue.push({ k: 'shatter', x: e.gx, z: e.gz, r: sRad, color: 0x7dd3fc });
                   for (const other of this.enemies) {
-                    if (other.hp > 0 && gridDist({ gx: other.gx, gz: other.gz }, { gx: e.gx, gz: e.gz }) <= 2.4) {
-                      this.dealDamage(other, 150 * techDmgMult * ocDmgMult, 'magic', t.slotIdx, false);
+                    if (other.hp > 0 && gridDistSq(other.gx, other.gz, e.gx, e.gz) <= sRadSq) {
+                      this.dealDamage(other, sDmg, 'magic', t.slotIdx, false);
                     }
                   }
                 }
               }
             } else if (isB) {
               const shred = stats.mrShred ?? 0.3;
-              const dur = t.level === '5B' ? 5.0 : t.level === '4B' ? 4.5 : 3.5;
+              const dur = t.level === '6B' ? 5.5 : t.level === '5B' ? 5.0 : t.level === '4B' ? 4.5 : 3.5;
               e.mrShredPct = Math.max(e.mrShredPct, shred);
               e.mrShredTimer = Math.max(e.mrShredTimer, dur);
-              if (t.level === '5B') {
-                e.magicVulnTimer = Math.max(e.magicVulnTimer, 4.0);
+              if (t.level === '5B' || t.level === '6B') {
+                e.magicVulnTimer = Math.max(e.magicVulnTimer, t.level === '6B' ? 4.5 : 4.0);
+                e.magicVulnMult = Math.max(e.magicVulnMult, t.level === '6B' ? 1.25 : 1.18);
               }
             }
           }
@@ -1936,9 +2124,10 @@ export class Simulation {
 
       // Chef
       else if (t.type === 'chef') {
-        const splash = stats.splashRadius ?? 1.8;
-        const isA = t.level === '3A' || t.level === '4A' || t.level === '5A';
-        const isB = t.level === '3B' || t.level === '4B' || t.level === '5B';
+        const splash = stats.splashRadius ?? 2.0;
+        const splashSq = splash * splash;
+        const isA = t.level.endsWith('A');
+        const isB = t.level.endsWith('B');
         const pKind: 0 | 1 | 2 = isA ? 1 : isB ? 2 : 0;
         const projKind = isA
           ? 'pot'
@@ -1959,15 +2148,15 @@ export class Simulation {
           kind: projKind,
         });
         for (const e of this.enemies) {
-          if (e.hp > 0 && gridDist({ gx: e.gx, gz: e.gz }, { gx: target.gx, gz: target.gz }) <= splash) {
+          if (e.hp > 0 && gridDistSq(e.gx, e.gz, target.gx, target.gz) <= splashSq) {
             this.applyTowerHit(t, e, rawDmg, 'magic', hasTriumphTrue && e.id === target.id, triumphPct);
           }
         }
-        if (this.puddles.length >= 14) this.puddles.shift();
+        if (this.puddles.length >= 16) this.puddles.shift();
         const burnDps =
-          t.level === '5A' ? 85 : t.level === '4A' ? 50 : t.level === '3A' ? 28 : 0;
+          t.level === '6A' ? 145 : t.level === '5A' ? 96 : t.level === '4A' ? 60 : t.level === '3A' ? 34 : 0;
         const spicyMult =
-          t.level === '5A' ? 1.32 : t.level === '4A' ? 1.26 : 1.2;
+          t.level === '6A' ? 1.38 : t.level === '5A' ? 1.32 : t.level === '4A' ? 1.26 : 1.2;
         this.puddles.push({
           id: this.nextId++,
           gx: target.gx,
@@ -1979,24 +2168,46 @@ export class Simulation {
           burnDps: burnDps * techDmgMult * ocDmgMult,
           burnType: 'magic',
           spicyMult,
-          stripDual: t.level === '5A',
+          stripDual: t.level === '5A' || t.level === '6A',
+          stripDualPct: t.level === '6A' ? 0.28 : 0.2,
           timeLeft: stats.puddleDur ?? 4.0,
           ownerSlotIdx: t.slotIdx,
         });
         if (isB) {
-          const healPct = t.level === '5B' ? 0.18 : t.level === '4B' ? 0.13 : 0.08;
+          const healPct = t.level === '6B' ? 0.24 : t.level === '5B' ? 0.18 : t.level === '4B' ? 0.13 : 0.08;
+          const respCut = t.level === '6B' ? 1.5 : t.level === '5B' ? 1.0 : 0;
           for (const u of this.meleeUnits) {
-            if (gridDist({ gx: u.gx, gz: u.gz }, { gx: target.gx, gz: target.gz }) <= splash) {
+            if (gridDistSq(u.gx, u.gz, target.gx, target.gz) <= splashSq) {
               if (u.respawnTimer <= 0 && u.hp > 0) {
                 const heal = u.maxHp * healPct;
                 u.hp = Math.min(u.maxHp, u.hp + heal);
-                this.vfxQueue.push({ k: 'heal', x: u.gx, z: u.gz, val: Math.round(heal) });
-              } else if (t.level === '5B' && u.respawnTimer > 0) {
-                u.respawnTimer = Math.max(0.1, u.respawnTimer - 1.0);
+                this.vfxQueue.push({ k: 'heal_beam', x: target.gx, z: target.gz, x2: u.gx, z2: u.gz, val: Math.round(heal) });
+              } else if (respCut > 0 && u.respawnTimer > 0) {
+                u.respawnTimer = Math.max(0.1, u.respawnTimer - respCut);
               }
             }
           }
         }
+      }
+    }
+  }
+
+  private strikeSkyBolt(
+    t: SimTower,
+    gx: number,
+    gz: number,
+    radius: number,
+    raw: number,
+    physShieldBonus: number,
+  ): void {
+    const rSq = radius * radius;
+    this.vfxQueue.push({ k: 'bolt_sky', x: gx, z: gz, r: radius });
+    this.vfxQueue.push({ k: 'boom', x: gx, z: gz, r: radius, color: 0xe879f9 });
+    for (const e of this.enemies) {
+      if (e.hp > 0 && gridDistSq(e.gx, e.gz, gx, gz) <= rSq) {
+        const sm = e.isBoss && e.shieldPhys > 0 ? physShieldBonus : 1.0;
+        this.dealDamage(e, raw * sm, 'magic', t.slotIdx, false);
+        if (!e.isBoss) e.stunTimer = Math.max(e.stunTimer, 1.0);
       }
     }
   }
@@ -2013,12 +2224,12 @@ export class Simulation {
     if (
       dmgType === 'phys' &&
       (target.slowTimer > 0 || target.freezeTimer > 0) &&
-      this.hasSynergy(tower.slotIdx, 'shatter')
+      this.hasSynergy(tower.slotIdx, 1 << 0)
     ) {
       finalRaw *= 1.25;
-      this.vfxQueue.push({ k: 'boom', x: target.gx, z: target.gz, r: 1.5, color: 0x7dd3fc });
+      this.vfxQueue.push({ k: 'shatter', x: target.gx, z: target.gz, r: 1.6, color: 0x7dd3fc });
       for (const other of this.enemies) {
-        if (other.id !== target.id && other.hp > 0 && gridDist({ gx: other.gx, gz: other.gz }, { gx: target.gx, gz: target.gz }) <= 1.5) {
+        if (other.id !== target.id && other.hp > 0 && gridDistSq(other.gx, other.gz, target.gx, target.gz) <= 2.25) {
           this.dealDamage(other, rawDmg * 0.35, 'phys', tower.slotIdx, false);
         }
       }
@@ -2039,20 +2250,27 @@ export class Simulation {
   ): void {
     if (e.hp <= 0 || raw <= 0) return;
 
+    const srcTower = sourceSlotIdx >= 0 ? this.towers.get(sourceSlotIdx) : undefined;
+    const mod = srcTower?.mod ?? null;
+
     let dmg = raw;
+    if (mod === 'boss_slayer' && (e.isBoss || e.isElite)) {
+      dmg *= 1.35;
+    }
     if (e.spicyTimer > 0) dmg *= e.spicyMult;
     if (e.freezeVulnTimer > 0) dmg *= e.freezeVulnMult;
-    if (e.magicVulnTimer > 0 && kind === 'magic') dmg *= 1.18;
-    if (e.sonicVulnTimer > 0) dmg *= 1.2;
+    if (e.magicVulnTimer > 0 && kind === 'magic') dmg *= e.magicVulnMult;
+    if (e.sonicVulnTimer > 0) dmg *= e.sonicVulnMult;
 
     if (e.isBoss && (e.shieldPhys > 0 || e.shieldMagic > 0)) {
+      const shModMult = mod === 'boss_slayer' ? 1.2 : 1.0;
       if (e.shieldPhys > 0) {
-        const sDmg = kind === 'magic' ? dmg * 1.5 : kind === 'phys' ? dmg * 0.2 : dmg;
+        const sDmg = (kind === 'magic' ? dmg * 1.5 : kind === 'phys' ? dmg * 0.2 : dmg) * shModMult;
         e.shieldPhys = Math.max(0, e.shieldPhys - sDmg);
         this.checkBossShieldBreak(e);
       }
       if (e.shieldMagic > 0) {
-        const sDmg = kind === 'phys' ? dmg * 1.5 : kind === 'magic' ? dmg * 0.2 : dmg;
+        const sDmg = (kind === 'phys' ? dmg * 1.5 : kind === 'magic' ? dmg * 0.2 : dmg) * shModMult;
         e.shieldMagic = Math.max(0, e.shieldMagic - sDmg);
         this.checkBossShieldBreak(e);
       }
@@ -2065,16 +2283,16 @@ export class Simulation {
       }
     }
 
-    const srcTower = sourceSlotIdx >= 0 ? this.towers.get(sourceSlotIdx) : undefined;
+    const modPen = mod === 'pierce' ? 0.25 : 0;
     const magicPen =
       kind === 'magic' && srcTower
         ? getTechMagicPen(this.players[srcTower.owner - 1].tech.magic)
         : 0;
 
     let finalDmg = dmg;
-    if (kind === 'phys') finalDmg = calcPhysicalDamage(dmg, e.armor, e.armorShredPct);
+    if (kind === 'phys') finalDmg = calcPhysicalDamage(dmg, e.armor, e.armorShredPct + modPen);
     else if (kind === 'magic') {
-      finalDmg = calcMagicDamage(dmg, e.mr, e.mrShredPct + magicPen);
+      finalDmg = calcMagicDamage(dmg, e.mr, e.mrShredPct + magicPen + modPen);
     }
 
     e.hp -= finalDmg;
@@ -2086,7 +2304,9 @@ export class Simulation {
       this.players[ultOwnerSlot - 1].totalDmg += rounded;
     }
 
-    if (isUlt || finalDmg >= 45 || e.isBoss) {
+    // Throttled damage numbers so VFX queue prioritizes beams/explosions/chains
+    if (this.dmgVfxThisTick < MAX_DMG_VFX_PER_TICK && (isUlt || e.isBoss || finalDmg >= 160)) {
+      this.dmgVfxThisTick++;
       this.vfxQueue.push({
         k: 'dmg',
         x: e.gx,
@@ -2105,37 +2325,40 @@ export class Simulation {
         e.shieldTimer = 0;
         e.stunTimer = Math.max(e.stunTimer, 3.0);
         e.hp -= e.maxHp * 0.08;
-        this.broadcastBossSkill(e, 'VỠ KHIÊN SONG HỆ!', 'Boss choáng 3.0s & mất 8% HP!', 'break', 3.0);
+        this.broadcastBossSkill(e, 'VỠ KHIÊN SONG HỆ!', 'Boss choáng 3.0s & mất 8% HP!', 'break', 3.4);
       }
     } else if (e.shieldTimer > 0 && e.shieldPhys <= 0 && e.shieldMagic <= 0) {
       e.shieldTimer = 0;
       e.stunTimer = Math.max(e.stunTimer, 2.5);
       e.hp -= e.maxHp * (e.bossNum === 1 ? 0.1 : 0.08);
-      this.broadcastBossSkill(e, 'VỠ KHIÊN!', 'Boss choáng 2.5s & mất máu lớn!', 'break', 2.8);
+      this.broadcastBossSkill(e, 'VỠ KHIÊN!', 'Boss choáng 2.5s & mất máu lớn!', 'break', 3.0);
     }
   }
 
   private syncBarracksUnits(tower: SimTower): void {
     const stats = TOWER_DEFS.barracks.levels[tower.level];
     const count = stats.unitCount ?? 2;
-    const isFortress = this.hasSynergy(tower.slotIdx, 'fortress');
+    const isFortress = this.hasSynergy(tower.slotIdx, 1 << 2);
     const ownerTech = this.players[tower.owner - 1].tech;
     const ocMelee = getOverclockMeleeMult(tower.overclock);
     const maxHp = Math.round(
-      (stats.unitHp ?? 180) *
+      (stats.unitHp ?? 200) *
         (isFortress ? 1.25 : 1.0) *
         getTechMeleeHpMult(ownerTech.melee) *
         ocMelee,
     );
     const armor =
-      (stats.unitArmor ?? 25) +
+      (stats.unitArmor ?? 28) +
       (isFortress ? 15 : 0) +
       getTechMeleeArmorBonus(ownerTech.melee);
     const dmg =
-      (stats.unitDmg ?? 14) *
+      (stats.unitDmg ?? 16) *
       getTechPhysDmgMult(ownerTech.phys) *
       ocMelee;
-    const aps = (stats.unitAps ?? 1.0) * getOverclockApsMult(tower.overclock);
+    const aps =
+      (stats.unitAps ?? 1.0) *
+      getOverclockApsMult(tower.overclock) *
+      (tower.mod === 'rapid' ? 1.22 : 1.0);
     const kind: 0 | 1 = stats.unitKind === 'goat' ? 1 : 0;
 
     const existing = this.meleeUnits.filter((u) => u.slotIdx === tower.slotIdx);
@@ -2189,15 +2412,17 @@ export class Simulation {
   private killMeleeUnit(u: SimMeleeUnit): void {
     u.hp = 0;
     const t = this.towers.get(u.slotIdx);
-    let resp = t ? TOWER_DEFS.barracks.levels[t.level].respawnSec ?? 8.0 : 8.0;
+    let resp = t ? (TOWER_DEFS.barracks.levels[t.level].respawnSec ?? 8.0) : 8.0;
     if (t) {
       resp *= getTechMeleeRespawnMult(this.players[t.owner - 1].tech.melee);
+      if (t.mod === 'rapid') resp *= 0.85;
       const slot = BUILD_SLOTS[t.slotIdx];
       let bestCut = 0;
       for (const f of this.towers.values()) {
         if (f.type !== 'farm') continue;
         const fStats = TOWER_DEFS.farm.levels[f.level];
-        if (fStats.respawnCut && gridDist(slot, BUILD_SLOTS[f.slotIdx]) <= (fStats.healRadius ?? 5.2)) {
+        const fRad = fStats.healRadius ?? 5.2;
+        if (fStats.respawnCut && gridDistSq(slot.gx, slot.gz, BUILD_SLOTS[f.slotIdx].gx, BUILD_SLOTS[f.slotIdx].gz) <= fRad * fRad) {
           bestCut = Math.max(bestCut, fStats.respawnCut);
         }
       }
@@ -2205,19 +2430,18 @@ export class Simulation {
     }
     u.respawnTimer = Math.max(1.2, resp);
     for (const eid of u.engagedIds) {
-      const e = this.enemies.find((x) => x.id === eid);
+      const e = this.enemyById.get(eid);
       if (e && e.engagedById === u.id) e.engagedById = null;
     }
     u.engagedIds = [];
   }
 
   private updateMeleeUnits(dt: number): void {
-    // Check Barracks 5A Aegis Aura sources (+18 HP/s nearby allied melee)
     const aegisSources: SimMeleeUnit[] = [];
     for (const u of this.meleeUnits) {
       if (u.respawnTimer > 0 || u.hp <= 0) continue;
       const t = this.towers.get(u.slotIdx);
-      if (t && t.type === 'barracks' && t.level === '5A') aegisSources.push(u);
+      if (t && t.type === 'barracks' && (t.level === '5A' || t.level === '6A')) aegisSources.push(u);
     }
 
     for (const u of this.meleeUnits) {
@@ -2236,10 +2460,9 @@ export class Simulation {
         continue;
       }
 
-      // Barracks 5A Aegis Aura heal
       if (aegisSources.length > 0 && u.hp < u.maxHp) {
         for (const aegis of aegisSources) {
-          if (gridDist({ gx: u.gx, gz: u.gz }, { gx: aegis.gx, gz: aegis.gz }) <= 3.2) {
+          if (gridDistSq(u.gx, u.gz, aegis.gx, aegis.gz) <= 10.24) {
             u.hp = Math.min(u.maxHp, u.hp + 18 * dt);
             break;
           }
@@ -2251,15 +2474,21 @@ export class Simulation {
         continue;
       }
 
-      u.engagedIds = u.engagedIds.filter((eid) => {
-        const e = this.enemies.find((x) => x.id === eid);
-        return !!e && e.hp > 0 && e.engagedById === u.id;
-      });
+      // Filter engagedIds without array closure churn
+      let writeIdx = 0;
+      for (let k = 0; k < u.engagedIds.length; k++) {
+        const eid = u.engagedIds[k];
+        const e = this.enemyById.get(eid);
+        if (e && e.hp > 0 && e.engagedById === u.id) {
+          u.engagedIds[writeIdx++] = eid;
+        }
+      }
+      u.engagedIds.length = writeIdx;
 
       if (u.engagedIds.length < u.blockMax) {
         for (const e of this.enemies) {
           if (e.hp <= 0 || e.engagedById !== null || e.ramTimer > 0) continue;
-          if (gridDist({ gx: e.gx, gz: e.gz }, { gx: t.rallyGx, gz: t.rallyGz }) <= 1.8) {
+          if (gridDistSq(e.gx, e.gz, t.rallyGx, t.rallyGz) <= 3.61) {
             e.engagedById = u.id;
             u.engagedIds.push(e.id);
             if (u.engagedIds.length >= u.blockMax) break;
@@ -2268,7 +2497,7 @@ export class Simulation {
       }
 
       if (u.engagedIds.length > 0) {
-        const target = this.enemies.find((x) => x.id === u.engagedIds[0]);
+        const target = this.enemyById.get(u.engagedIds[0]);
         if (target) {
           const tx = target.gx - 0.35;
           const tz = target.gz;
@@ -2281,28 +2510,38 @@ export class Simulation {
             const ownerTech = this.players[t.owner - 1].tech;
             const hitRaw = applyCrit(u.dmg, getTechPhysCritChance(ownerTech.phys), this.rng()).dmg;
             this.dealDamage(target, hitRaw, 'phys', u.slotIdx, false);
+            this.vfxQueue.push({
+              k: 'slash',
+              x: target.gx,
+              z: target.gz,
+              color: u.unitKind === 1 ? 0x38bdf8 : 0xfacc15,
+              r: u.unitKind === 1 ? 1.4 : 1.25,
+            });
             this.vfxQueue.push({ k: 'sfx', kind: 'melee_slash' });
 
-            // Buffalo 5A Ground Slam every 4th strike
-            if (t.level === '5A' && u.hitCount % 4 === 0) {
-              this.vfxQueue.push({ k: 'boom', x: u.gx, z: u.gz, r: 1.8, color: 0x10b981 });
+            // Buffalo 5A/6A Ground Slam every 4th strike
+            if ((t.level === '5A' || t.level === '6A') && u.hitCount % 4 === 0) {
+              const slamDmg = (t.level === '6A' ? 190 : 130) * getOverclockMeleeMult(t.overclock);
+              const slamRad = t.level === '6A' ? 2.2 : 1.9;
+              const slamRadSq = slamRad * slamRad;
+              this.vfxQueue.push({ k: 'boom', x: u.gx, z: u.gz, r: slamRad, color: 0x10b981 });
               for (const other of this.enemies) {
-                if (other.hp > 0 && gridDist({ gx: other.gx, gz: other.gz }, { gx: u.gx, gz: u.gz }) <= 1.8) {
-                  this.dealDamage(other, 110 * getOverclockMeleeMult(t.overclock), 'phys', u.slotIdx, false);
+                if (other.hp > 0 && gridDistSq(other.gx, other.gz, u.gx, u.gz) <= slamRadSq) {
+                  this.dealDamage(other, slamDmg, 'phys', u.slotIdx, false);
                 }
               }
             }
 
-            // Goat spear true damage + 5B armor shred & lifesteal
+            // Goat spear true damage + 5B/6B armor shred & lifesteal
             if (u.unitKind === 1 && target.hp > 0) {
-              const pct = t.level === '5B' ? 0.07 : t.level === '4B' ? 0.065 : 0.05;
-              const cap = t.level === '5B' ? 110 : t.level === '4B' ? 75 : 45;
+              const pct = t.level === '6B' ? 0.08 : t.level === '5B' ? 0.07 : t.level === '4B' ? 0.065 : 0.05;
+              const cap = t.level === '6B' ? 200 : t.level === '5B' ? 135 : t.level === '4B' ? 90 : 55;
               const trueBonus = Math.min(cap, target.hp * pct);
               this.dealDamage(target, trueBonus, 'true', u.slotIdx, false);
-              if (t.level === '5B') {
-                target.armorShredPct = Math.max(target.armorShredPct, 0.25);
-                target.armorShredTimer = Math.max(target.armorShredTimer, 3.0);
-                u.hp = Math.min(u.maxHp, u.hp + hitRaw * 0.12);
+              if (t.level === '5B' || t.level === '6B') {
+                target.armorShredPct = Math.max(target.armorShredPct, t.level === '6B' ? 0.35 : 0.25);
+                target.armorShredTimer = Math.max(target.armorShredTimer, 3.5);
+                u.hp = Math.min(u.maxHp, u.hp + hitRaw * (t.level === '6B' ? 0.16 : 0.12));
               }
             }
           }
@@ -2338,12 +2577,13 @@ export class Simulation {
           this.players[0].kills++;
         }
 
-        // Elephant 3A/4A/5A Ult CD reduction on kill
+        // Elephant 3A–6A Ult CD reduction on kill
         for (const t of this.towers.values()) {
-          if (t.type === 'elephant' && (t.level === '3A' || t.level === '4A' || t.level === '5A')) {
-            const rad = TOWER_DEFS.elephant.levels[t.level].range ?? 4.8;
-            if (gridDist({ gx: e.gx, gz: e.gz }, BUILD_SLOTS[t.slotIdx]) <= rad) {
-              const cut = t.level === '5A' ? 0.85 : t.level === '4A' ? 0.65 : 0.5;
+          if (t.type === 'elephant' && t.level.endsWith('A')) {
+            const rad = TOWER_DEFS.elephant.levels[t.level].range ?? 5.0;
+            const slot = BUILD_SLOTS[t.slotIdx];
+            if (gridDistSq(e.gx, e.gz, slot.gx, slot.gz) <= rad * rad) {
+              const cut = t.level === '6A' ? 1.1 : t.level === '5A' ? 0.85 : t.level === '4A' ? 0.65 : 0.5;
               this.players[0].ultCd1 = Math.max(0, this.players[0].ultCd1 - cut);
               this.players[0].ultCd2 = Math.max(0, this.players[0].ultCd2 - cut);
               this.players[1].ultCd1 = Math.max(0, this.players[1].ultCd1 - cut);
@@ -2351,13 +2591,14 @@ export class Simulation {
           }
         }
 
-        // Farm 5A Golden Harvest +10% kill bounty
+        // Farm 5A (+10%) / 6A (+12%) Golden Harvest kill bounty aura
         let bountyMult = 1.0;
         for (const t of this.towers.values()) {
-          if (t.type === 'farm' && t.level === '5A') {
-            if (gridDist({ gx: e.gx, gz: e.gz }, BUILD_SLOTS[t.slotIdx]) <= 5.5) {
-              bountyMult = 1.1;
-              break;
+          if (t.type === 'farm' && (t.level === '5A' || t.level === '6A')) {
+            const rad = t.level === '6A' ? 6.2 : 5.5;
+            const slot = BUILD_SLOTS[t.slotIdx];
+            if (gridDistSq(e.gx, e.gz, slot.gx, slot.gz) <= rad * rad) {
+              bountyMult = Math.max(bountyMult, t.level === '6A' ? 1.12 : 1.1);
             }
           }
         }
@@ -2371,8 +2612,8 @@ export class Simulation {
               this.players[1].gold += reward;
             }
           }
-          this.vfxQueue.push({ k: 'boom', x: e.gx, z: e.gz, r: 3.5, color: 0xfacc15 });
-          this.vfxQueue.push({ k: 'scorch', x: e.gx, z: e.gz, r: 2.8 });
+          this.vfxQueue.push({ k: 'boom', x: e.gx, z: e.gz, r: 4.0, color: 0xfacc15 });
+          this.vfxQueue.push({ k: 'scorch', x: e.gx, z: e.gz, r: 3.0 });
         } else if (e.gold > 0) {
           const totalGold = Math.round(e.gold * bountyMult);
           if (this.isSolo) {
@@ -2389,24 +2630,36 @@ export class Simulation {
       }
 
       if (e.engagedById !== null) {
-        const u = this.meleeUnits.find((x) => x.id === e.engagedById);
-        if (u) u.engagedIds = u.engagedIds.filter((eid) => eid !== e.id);
+        for (let m = 0; m < this.meleeUnits.length; m++) {
+          const u = this.meleeUnits[m];
+          if (u.id === e.engagedById) {
+            const idx = u.engagedIds.indexOf(e.id);
+            if (idx >= 0) u.engagedIds.splice(idx, 1);
+            break;
+          }
+        }
       }
-      this.enemies.splice(i, 1);
+      this.enemyById.delete(e.id);
+      // Swap-and-pop removal for O(1) cleanup!
+      const last = this.enemies.length - 1;
+      if (i !== last) this.enemies[i] = this.enemies[last];
+      this.enemies.pop();
     }
   }
 
   private pickTarget(slot: { gx: number; gz: number }, range: number, mode: TargetMode): SimEnemy | null {
+    const rSq = range * range;
     let best: SimEnemy | null = null;
     let bestScore = -Infinity;
-    for (const e of this.enemies) {
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
       if (e.hp <= 0) continue;
-      const d = gridDist({ gx: e.gx, gz: e.gz }, slot);
-      if (d > range) continue;
+      const dSq = gridDistSq(e.gx, e.gz, slot.gx, slot.gz);
+      if (dSq > rSq) continue;
       let score = e.progress;
       if (mode === 'high_hp') score = e.hp;
-      else if (mode === 'strong') score = (e.isBoss ? 1e7 : 0) + e.maxHp;
-      else if (mode === 'closest') score = -d;
+      else if (mode === 'strong') score = (e.isBoss ? 1e8 : e.isElite ? 1e5 : 0) + e.maxHp;
+      else if (mode === 'closest') score = -dSq;
       if (score > bestScore) {
         bestScore = score;
         best = e;
@@ -2422,10 +2675,15 @@ export class Simulation {
       type: t.type,
     }));
     this.synergies = computeSynergyLinks(lite, this.isSolo);
+    this.synergyMaskBySlot.clear();
+    for (const l of this.synergies) {
+      const bit = l.id === 'shatter' ? 1 : l.id === 'conductive' ? 2 : l.id === 'fortress' ? 4 : 8;
+      this.synergyMaskBySlot.set(l.slotA, (this.synergyMaskBySlot.get(l.slotA) ?? 0) | bit);
+      this.synergyMaskBySlot.set(l.slotB, (this.synergyMaskBySlot.get(l.slotB) ?? 0) | bit);
+    }
     for (const t of this.towers.values()) {
       if (t.type === 'barracks') this.syncBarracksUnits(t);
     }
-    this.towersDirty = true;
   }
 
   private buildMvpSummary(): MatchSummaryPlayer[] {
@@ -2460,6 +2718,7 @@ export class Simulation {
         type: t.type,
         level: t.level,
         overclock: t.overclock,
+        mod: t.mod,
         invested: t.invested,
         totalDmg: t.totalDmg,
         targetMode: t.targetMode,
@@ -2478,16 +2737,18 @@ export class Simulation {
 
   private flushTowersSync(): void {
     this.emit.send(this.getTowersSyncPacket());
-    this.towersDirty = false;
   }
 
   private flushVfx(): void {
     if (this.vfxQueue.length === 0) return;
-    this.emit.send({ type: 'vfx_event', events: this.vfxQueue.splice(0, 90) });
+    this.emit.send({ type: 'vfx_event', events: this.vfxQueue.splice(0, 75) });
   }
 
   public emitSnap(): void {
-    const enemies: EnemyTuple[] = this.enemies.map((e) => {
+    const enemies: EnemyTuple[] = new Array(this.enemies.length);
+    let bossEnemy: SimEnemy | null = null;
+    for (let i = 0; i < this.enemies.length; i++) {
+      const e = this.enemies[i];
       let mask = 0;
       if (e.slowTimer > 0) mask |= STATUS_SLOW;
       if (e.freezeTimer > 0) mask |= STATUS_FREEZE;
@@ -2500,7 +2761,7 @@ export class Simulation {
       if (e.lionBuffTimer > 0) mask |= STATUS_LION_BUFF;
       if (e.stunTimer > 0) mask |= STATUS_STUN;
       if (e.ramTimer > 0) mask |= STATUS_RAM;
-      return [
+      enemies[i] = [
         e.id,
         e.typeIdx,
         e.lane,
@@ -2510,19 +2771,22 @@ export class Simulation {
         Math.round(e.shieldMagic),
         mask,
       ];
-    });
+      if (!bossEnemy && e.isBoss && e.hp > 0) bossEnemy = e;
+    }
 
-    const melee: MeleeTuple[] = this.meleeUnits.map((u) => {
+    const melee: MeleeTuple[] = new Array(this.meleeUnits.length);
+    for (let i = 0; i < this.meleeUnits.length; i++) {
+      const u = this.meleeUnits[i];
       let mask = 0;
       if (u.respawnTimer > 0) mask |= 1;
       if (u.engagedIds.length > 0) mask |= 2;
       if (u.immuneCd <= 0) {
         const t = this.towers.get(u.slotIdx);
-        if (t && t.type === 'barracks' && (t.level === '3A' || t.level === '4A' || t.level === '5A')) {
+        if (t && t.type === 'barracks' && t.level.endsWith('A') && getTowerTier(t.level) >= 3) {
           mask |= 4;
         }
       }
-      return [
+      melee[i] = [
         u.id,
         u.slotIdx,
         u.owner,
@@ -2534,7 +2798,7 @@ export class Simulation {
         Math.round(u.respawnTimer * 10),
         mask,
       ];
-    });
+    }
 
     const puddles: PuddleTuple[] = this.puddles.map((p) => [
       p.id,
@@ -2553,21 +2817,20 @@ export class Simulation {
     }
 
     let boss: BossBarState | null = null;
-    const b = this.enemies.find((e) => e.isBoss && e.hp > 0);
-    if (b) {
-      const def = ENEMY_DEFS[b.typeIdx];
-      const pct = (b.hp / b.maxHp) * 100;
+    if (bossEnemy) {
+      const def = ENEMY_DEFS[bossEnemy.typeIdx];
+      const pct = (bossEnemy.hp / bossEnemy.maxHp) * 100;
       const phaseLabel = pct > 66 ? 'Phase 1' : pct > 33 ? 'Phase 2' : 'Phase 3';
       boss = {
-        id: b.id,
-        typeIdx: b.typeIdx,
+        id: bossEnemy.id,
+        typeIdx: bossEnemy.typeIdx,
         name: def?.name ?? 'BOSS',
-        hp: Math.round(b.hp),
-        maxHp: b.maxHp,
-        shieldPhys: Math.round(b.shieldPhys),
-        shieldPhysMax: b.shieldPhysMax,
-        shieldMagic: Math.round(b.shieldMagic),
-        shieldMagicMax: b.shieldMagicMax,
+        hp: Math.round(bossEnemy.hp),
+        maxHp: bossEnemy.maxHp,
+        shieldPhys: Math.round(bossEnemy.shieldPhys),
+        shieldPhysMax: bossEnemy.shieldPhysMax,
+        shieldMagic: Math.round(bossEnemy.shieldMagic),
+        shieldMagicMax: bossEnemy.shieldMagicMax,
         phaseLabel,
         warningText: this.lastBossWarning || undefined,
       };

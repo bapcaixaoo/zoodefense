@@ -15,8 +15,11 @@ import { useGameStore } from '../store/gameStore';
 export function TechGatePanel() {
   const show = useGameStore((s) => s.showTechPanel);
   const cancelMode = useGameStore((s) => s.cancelMode);
-  const you = useGameStore((s) => s.you);
-  const players = useGameStore((s) => s.players);
+  const gold = useGameStore((s) => s.myGold);
+  const myTechPhys = useGameStore((s) => s.myTechPhys);
+  const myTechMagic = useGameStore((s) => s.myTechMagic);
+  const myTechMelee = useGameStore((s) => s.myTechMelee);
+  const myTechUlt = useGameStore((s) => s.myTechUlt);
   const gateHp = useGameStore((s) => s.gateHp);
   const maxGateHp = useGameStore((s) => s.maxGateHp);
   const gateShields = useGameStore((s) => s.gateShields);
@@ -24,15 +27,19 @@ export function TechGatePanel() {
 
   if (!show) return null;
 
-  const me = players[you - 1];
-  const gold = me?.gold ?? 0;
+  const techLvls = {
+    phys: myTechPhys,
+    magic: myTechMagic,
+    melee: myTechMelee,
+    ult: myTechUlt,
+  };
   const repairCost = getGateRepairCost(gateRepairCount);
   const shieldCost = getGateShieldCost(gateShields);
   const canRepair = gateHp < maxGateHp && gold >= repairCost;
   const canBuyShield = shieldCost !== null && gold >= shieldCost;
 
   return (
-    <div className="fixed left-2 top-16 z-30 w-[330px] max-w-[94vw] hud-glass rounded-2xl p-3.5 text-xs space-y-3">
+    <div className="fixed left-2 top-16 z-30 w-[334px] max-w-[94vw] hud-glass rounded-2xl p-3.5 text-xs space-y-3">
       <div className="flex items-center justify-between border-b border-slate-600/60 pb-2">
         <div className="flex items-center gap-1.5 font-display font-extrabold text-base text-amber-300">
           <FlaskConical className="w-4 h-4 text-emerald-400" />
@@ -46,7 +53,6 @@ export function TechGatePanel() {
         </button>
       </div>
 
-      {/* 4 Global Tech Branches (per player, 5 tiers each) */}
       <div className="space-y-2">
         <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-sky-300">
           <span>Phòng Nghiên Cứu Sở Thú</span>
@@ -55,7 +61,7 @@ export function TechGatePanel() {
 
         {TECH_BRANCH_ORDER.map((branch) => {
           const def = GLOBAL_TECH_DEFS[branch];
-          const lvl = me?.tech?.[branch] ?? 0;
+          const lvl = techLvls[branch];
           const cost = getTechUpgradeCost(lvl);
           const maxed = lvl >= GLOBAL_TECH_MAX_LEVEL;
           const afford = cost !== null && gold >= cost;
@@ -73,12 +79,12 @@ export function TechGatePanel() {
                   <span className="font-bold text-white truncate">{def.name}</span>
                 </div>
                 <span className="text-[10px] font-extrabold text-slate-300 tabular-nums">
-                  {lvl}/5
+                  {lvl}/{GLOBAL_TECH_MAX_LEVEL}
                 </span>
               </div>
 
               <div className="flex items-center gap-1">
-                {Array.from({ length: 5 }, (_, i) => (
+                {Array.from({ length: GLOBAL_TECH_MAX_LEVEL }, (_, i) => (
                   <div
                     key={i}
                     className="h-1.5 flex-1 rounded-full transition"
@@ -108,7 +114,6 @@ export function TechGatePanel() {
         })}
       </div>
 
-      {/* Shared Co-op Zoo Gate Fortification */}
       <div className="border-t border-slate-600/60 pt-2.5 space-y-2">
         <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-emerald-300">
           <span className="flex items-center gap-1">

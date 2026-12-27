@@ -5,6 +5,7 @@ import {
   SYNERGY_DEFS,
   SYNERGY_RADIUS,
   TOWER_DEFS,
+  TOWER_MOD_DEFS,
   getAllRoadCells,
   getTowerBranch,
   getTowerTier,
@@ -28,7 +29,10 @@ interface TowerVisual {
   floater: THREE.Object3D | null;
   satellites: THREE.Group | null;
   crown: THREE.Object3D | null;
+  apexRing: THREE.Mesh | null;
   goldHalo: THREE.Mesh | null;
+  modOrb: THREE.Mesh | null;
+  buffRing: THREE.Mesh;
   ocSprite: THREE.Sprite | null;
   flag: THREE.Group | null;
   lockSprite: THREE.Sprite;
@@ -37,6 +41,16 @@ interface TowerVisual {
   targetYaw: number;
   recoil: number;
   baseTurretY: number;
+}
+
+interface SynergyVisual {
+  beam: THREE.Mesh;
+  bead: THREE.Mesh;
+  ax: number;
+  az: number;
+  bx: number;
+  bz: number;
+  phase: number;
 }
 
 interface MeleeVisual {
@@ -48,44 +62,71 @@ interface MeleeVisual {
   targetZ: number;
 }
 
+const MAX_PREVIEW_BEAMS = 8;
+
 export class TowerRenderer {
   private root = new THREE.Group();
   private synergyGroup = new THREE.Group();
   private previewGroup = new THREE.Group();
-  private previewSynGroup = new THREE.Group();
   private rallyHighlightGroup = new THREE.Group();
   private meleeGroup = new THREE.Group();
 
   private towers = new Map<number, TowerVisual>();
+  private synergyVisuals: SynergyVisual[] = [];
   private meleeVisuals = new Map<number, MeleeVisual>();
   private assets: AssetManager;
   private rangeCircle: THREE.Mesh;
   private rangeMat: THREE.MeshBasicMaterial;
   private ghostMesh: THREE.Group | null = null;
   private ghostKey = '';
+  private previewBeamPool: THREE.Mesh[] = [];
   private roadHighlightMeshes: THREE.Mesh[] = [];
+  private unitGeoCache = {
+    beam: new THREE.PlaneGeometry(1, 0.38),
+    bead: new THREE.SphereGeometry(0.18, 8, 6),
+    modOrb: new THREE.OctahedronGeometry(0.24, 0),
+    buffRing: new THREE.RingGeometry(0.98, 1.12, 24),
+  };
 
   constructor(scene: THREE.Scene, assets: AssetManager) {
     this.assets = assets;
     scene.add(this.root);
     this.root.add(this.synergyGroup);
     this.root.add(this.previewGroup);
-    this.root.add(this.previewSynGroup);
     this.root.add(this.rallyHighlightGroup);
     this.root.add(this.meleeGroup);
 
     this.rangeMat = new THREE.MeshBasicMaterial({
       color: 0x38bdf8,
       transparent: true,
-      opacity: 0.28,
+      opacity: 0.32,
       side: THREE.DoubleSide,
       depthWrite: false,
     });
-    this.rangeCircle = new THREE.Mesh(new THREE.RingGeometry(0.94, 1.0, 40), this.rangeMat);
+    this.rangeCircle = new THREE.Mesh(new THREE.RingGeometry(0.94, 1.0, 44), this.rangeMat);
     this.rangeCircle.rotation.x = -Math.PI / 2;
     this.rangeCircle.position.y = 0.14;
     this.rangeCircle.visible = false;
     this.previewGroup.add(this.rangeCircle);
+
+    // Preallocated Zero-GC preview synergy beams
+    for (let i = 0; i < MAX_PREVIEW_BEAMS; i++) {
+      const m = new THREE.Mesh(
+        this.unitGeoCache.beam,
+        new THREE.MeshBasicMaterial({
+          color: 0x38bdf8,
+          transparent: true,
+          opacity: 0.9,
+          blending: THREE.AdditiveBlending,
+          side: THREE.DoubleSide,
+          depthWrite: false,
+        }),
+      );
+      m.rotation.x = -Math.PI / 2;
+      m.visible = false;
+      this.previewGroup.add(m);
+      this.previewBeamPool.push(m);
+    }
 
     const roadCells = getAllRoadCells();
     const hMat = new THREE.MeshBasicMaterial({
@@ -130,9 +171,9 @@ export class TowerRenderer {
     canvas.height = 64;
     const ctx = canvas.getContext('2d')!;
     ctx.clearRect(0, 0, 128, 64);
-    ctx.fillStyle = 'rgba(15, 23, 42, 0.85)';
+    ctx.fillStyle = 'rgba(15, 23, 42, 0.88)';
     ctx.beginPath();
-    ctx.roundRect(16, 10, 96, 44, 18);
+    ctx.roundRect(14, 10, 100, 44, 18);
     ctx.fill();
     ctx.lineWidth = 4;
     ctx.strokeStyle = '#facc15';
@@ -145,8 +186,8 @@ export class TowerRenderer {
     const tex = new THREE.CanvasTexture(canvas);
     const mat = new THREE.SpriteMaterial({ map: tex, transparent: true, depthTest: false });
     const sp = new THREE.Sprite(mat);
-    sp.scale.set(1.25, 0.62, 1);
-    sp.position.set(0, 3.35, 0);
+    sp.scale.set(1.3, 0.65, 1);
+    sp.position.set(0, 3.65, 0);
     sp.renderOrder = 15;
     return sp;
   }
@@ -167,6 +208,23 @@ export class TowerRenderer {
     ring.position.y = 0.04;
     group.add(ring);
 
+    // Subtle Elephant / Chef buff aura indicator ring beneath buffed towers
+    const buffRing = new THREE.Mesh(
+      this.unitGeoCache.buffRing,
+      new THREE.MeshBasicMaterial({
+        color: 0x22d3ee,
+        transparent: true,
+        opacity: 0.62,
+        blending: THREE.AdditiveBlending,
+        side: THREE.DoubleSide,
+        depthWrite: false,
+      }),
+    );
+    buffRing.rotation.x = -Math.PI / 2;
+    buffRing.position.y = 0.06;
+    buffRing.visible = false;
+    group.add(buffRing);
+
     const turret = new THREE.Group();
     group.add(turret);
     let floater: THREE.Object3D | null = null;
@@ -181,10 +239,10 @@ export class TowerRenderer {
         this.addModel(group, '/assets/models/tower-defense/tower-round-top-a.glb', 0, 0.65, 0, 1.25);
         this.addModel(turret, '/assets/models/cube-pets/animal-bunny.glb', 0, 1.15, 0, 0.85);
         if (isA) {
-          this.addModel(turret, '/assets/models/tower-defense/weapon-ballista.glb', 0, 1.28, 0.45, 0.92);
+          this.addModel(turret, '/assets/models/tower-defense/weapon-ballista.glb', 0, 1.28, 0.45, 0.95);
         } else if (isB) {
-          this.addModel(turret, '/assets/models/blaster/blaster-d.glb', 0.25, 1.38, 0.35, 1.12);
-          this.addModel(turret, '/assets/models/blaster/scope-large-a.glb', 0.25, 1.56, 0.35, 1.12);
+          this.addModel(turret, '/assets/models/blaster/blaster-d.glb', 0.25, 1.38, 0.35, 1.14);
+          this.addModel(turret, '/assets/models/blaster/scope-large-a.glb', 0.25, 1.56, 0.35, 1.14);
         } else {
           this.addModel(turret, '/assets/models/mini-forest/weapon-bow.glb', 0.28, 1.35, 0.32, 1.0);
         }
@@ -195,11 +253,11 @@ export class TowerRenderer {
         this.addModel(group, '/assets/models/tower-defense/tower-square-top-a.glb', 0, 0.65, 0, 1.25);
         this.addModel(turret, '/assets/models/cube-pets/animal-squirrel.glb', 0, 1.15, -0.15, 0.85);
         if (isA) {
-          this.addModel(turret, '/assets/models/tower-defense/weapon-catapult.glb', 0, 1.25, 0.3, 0.96);
+          this.addModel(turret, '/assets/models/tower-defense/weapon-catapult.glb', 0, 1.25, 0.3, 0.98);
         } else if (isB) {
-          this.addModel(turret, '/assets/models/tower-defense/weapon-turret.glb', 0, 1.25, 0.35, 0.96);
+          this.addModel(turret, '/assets/models/tower-defense/weapon-turret.glb', 0, 1.25, 0.35, 0.98);
         } else {
-          this.addModel(turret, '/assets/models/tower-defense/weapon-cannon.glb', 0, 1.25, 0.32, 0.9);
+          this.addModel(turret, '/assets/models/tower-defense/weapon-cannon.glb', 0, 1.25, 0.32, 0.92);
         }
         break;
 
@@ -214,7 +272,7 @@ export class TowerRenderer {
           0,
           2.35,
           0,
-          tier >= 4 ? 0.95 : tier === 3 ? 0.85 : 0.65,
+          tier >= 6 ? 1.15 : tier >= 4 ? 0.95 : tier === 3 ? 0.85 : 0.65,
         );
         break;
 
@@ -228,7 +286,7 @@ export class TowerRenderer {
           0,
           2.3,
           0,
-          tier >= 4 ? 1.0 : tier === 3 ? 0.9 : 0.7,
+          tier >= 6 ? 1.18 : tier >= 4 ? 1.0 : tier === 3 ? 0.9 : 0.7,
         );
         break;
 
@@ -264,7 +322,7 @@ export class TowerRenderer {
           0,
           1.85,
           0,
-          tier >= 4 ? 1.05 : tier === 3 ? 0.92 : 0.72,
+          tier >= 6 ? 1.25 : tier >= 4 ? 1.05 : tier === 3 ? 0.92 : 0.72,
         );
         break;
 
@@ -279,16 +337,16 @@ export class TowerRenderer {
           0,
           2.25,
           0,
-          tier >= 4 ? 1.05 : tier === 3 ? 0.92 : 0.7,
+          tier >= 6 ? 1.22 : tier >= 4 ? 1.05 : tier === 3 ? 0.92 : 0.7,
         );
         break;
     }
 
-    // Visual progression rings by tier:
-    // T2: blue ring, T3: amber/rose ring, T4: silver-cyan aura + 2 orbiting crystals, T5: golden halo + crown!
     let satellites: THREE.Group | null = null;
     let crown: THREE.Object3D | null = null;
+    let apexRing: THREE.Mesh | null = null;
     let goldHalo: THREE.Mesh | null = null;
+    let modOrb: THREE.Mesh | null = null;
 
     if (tier >= 2) {
       const badgeColor =
@@ -300,9 +358,11 @@ export class TowerRenderer {
               : 0xf43f5e
             : tier === 4
               ? 0x7dd3fc
-              : 0xfde047;
+              : tier === 5
+                ? 0xfde047
+                : 0xf43f5e;
       const badge = new THREE.Mesh(
-        new THREE.TorusGeometry(0.64, tier >= 4 ? 0.075 : 0.055, 6, 20),
+        new THREE.TorusGeometry(0.66, tier >= 5 ? 0.085 : 0.06, 6, 22),
         new THREE.MeshBasicMaterial({ color: badgeColor }),
       );
       badge.rotation.x = Math.PI / 2;
@@ -311,50 +371,88 @@ export class TowerRenderer {
     }
 
     if (tier >= 4) {
-      // Tier 4+: Azure-Silver orbiting crystals
       satellites = new THREE.Group();
-      satellites.position.y = 1.45;
+      satellites.position.y = 1.5;
       const cryUrl =
-        tier === 5
+        tier >= 5
           ? '/assets/models/tower-defense/detail-crystal-large.glb'
           : '/assets/models/tower-defense/snow-detail-crystal.glb';
-      this.addModel(satellites, cryUrl, 0.95, 0, 0, 0.42);
-      this.addModel(satellites, cryUrl, -0.95, 0, 0, 0.42);
+      const satCount = tier >= 6 ? 3 : 2;
+      for (let i = 0; i < satCount; i++) {
+        const ang = (i * Math.PI * 2) / satCount;
+        this.addModel(
+          satellites,
+          cryUrl,
+          Math.cos(ang) * 0.98,
+          0,
+          Math.sin(ang) * 0.98,
+          tier >= 6 ? 0.5 : 0.42,
+        );
+      }
       group.add(satellites);
 
-      const silverRing = new THREE.Mesh(
-        new THREE.TorusGeometry(0.92, 0.04, 6, 28),
+      const auraRing = new THREE.Mesh(
+        new THREE.TorusGeometry(0.95, tier >= 6 ? 0.06 : 0.045, 6, 28),
         new THREE.MeshBasicMaterial({
-          color: tier === 5 ? 0xfacc15 : 0xe0f2fe,
+          color: tier >= 6 ? 0xfb7185 : tier === 5 ? 0xfacc15 : 0xe0f2fe,
           transparent: true,
-          opacity: 0.85,
+          opacity: 0.9,
+          blending: THREE.AdditiveBlending,
         }),
       );
-      silverRing.rotation.x = Math.PI / 2;
-      silverRing.position.y = 0.48;
-      group.add(silverRing);
+      auraRing.rotation.x = Math.PI / 2;
+      auraRing.position.y = 0.52;
+      group.add(auraRing);
     }
 
-    if (tier === 5) {
-      // Tier 5 Huyền Thoại: Radiant golden halo + spinning golden crown star!
+    if (tier >= 5) {
       goldHalo = new THREE.Mesh(
-        new THREE.RingGeometry(0.95, 1.32, 32),
+        new THREE.RingGeometry(0.95, tier >= 6 ? 1.52 : 1.35, 32),
         new THREE.MeshBasicMaterial({
-          color: 0xfacc15,
+          color: tier >= 6 ? 0xf43f5e : 0xfacc15,
           transparent: true,
-          opacity: 0.48,
+          opacity: 0.52,
+          blending: THREE.AdditiveBlending,
           side: THREE.DoubleSide,
           depthWrite: false,
         }),
       );
       goldHalo.rotation.x = -Math.PI / 2;
-      goldHalo.position.y = 0.08;
+      goldHalo.position.y = 0.09;
       group.add(goldHalo);
 
-      crown = this.addModel(group, '/assets/models/platformer/star.glb', 0, 2.75, 0, 0.82);
+      crown = this.addModel(group, '/assets/models/platformer/star.glb', 0, 2.85, 0, tier >= 6 ? 0.98 : 0.82);
     }
 
-    // Overclock +1/+2/+3 badge sprite
+    // Tier 6 Apex tilted crimson-gold orbit ring!
+    if (tier >= 6) {
+      apexRing = new THREE.Mesh(
+        new THREE.TorusGeometry(1.12, 0.075, 8, 32),
+        new THREE.MeshBasicMaterial({
+          color: 0xfacc15,
+          transparent: true,
+          opacity: 0.92,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }),
+      );
+      apexRing.position.y = 1.65;
+      apexRing.rotation.x = Math.PI * 0.34;
+      group.add(apexRing);
+    }
+
+    // Tower Mod Rune orbiting octahedral crystal!
+    if (t.mod) {
+      modOrb = new THREE.Mesh(
+        this.unitGeoCache.modOrb,
+        new THREE.MeshBasicMaterial({
+          color: new THREE.Color(TOWER_MOD_DEFS[t.mod].color),
+        }),
+      );
+      modOrb.position.set(0.82, 2.35, 0);
+      group.add(modOrb);
+    }
+
     const ocSprite = t.overclock > 0 ? this.makeOverclockSprite(t.overclock) : null;
     if (ocSprite) group.add(ocSprite);
 
@@ -364,7 +462,7 @@ export class TowerRenderer {
       if (flag) {
         const rw = gridToWorld(t.rallyGx, t.rallyGz);
         flag.position.set(rw.x, 0.08, rw.z);
-        flag.scale.set(1.15, 1.15, 1.15);
+        flag.scale.set(1.2, 1.2, 1.2);
         this.root.add(flag);
       }
     }
@@ -377,8 +475,8 @@ export class TowerRenderer {
         depthTest: false,
       }),
     );
-    lockSprite.position.y = 1.6;
-    lockSprite.scale.set(1.85, 1.85, 1);
+    lockSprite.position.y = 1.65;
+    lockSprite.scale.set(1.95, 1.95, 1);
     lockSprite.visible = false;
     group.add(lockSprite);
 
@@ -389,21 +487,24 @@ export class TowerRenderer {
         depthTest: false,
       }),
     );
-    lockExcl.position.y = 2.85;
-    lockExcl.scale.set(1.0, 1.0, 1);
+    lockExcl.position.y = 2.95;
+    lockExcl.scale.set(1.1, 1.1, 1);
     lockExcl.visible = false;
     group.add(lockExcl);
 
     this.root.add(group);
     return {
-      key: `${t.type}_${t.level}_${t.owner}_${t.overclock}`,
+      key: `${t.type}_${t.level}_${t.owner}_${t.overclock}_${t.mod ?? ''}`,
       slotIdx: t.slotIdx,
       group,
       turret,
       floater,
       satellites,
       crown,
+      apexRing,
       goldHalo,
+      modOrb,
+      buffRing,
       ocSprite,
       flag,
       lockSprite,
@@ -424,7 +525,7 @@ export class TowerRenderer {
     const alive = new Set<number>();
     for (const t of list) {
       alive.add(t.slotIdx);
-      const key = `${t.type}_${t.level}_${t.owner}_${t.overclock}`;
+      const key = `${t.type}_${t.level}_${t.owner}_${t.overclock}_${t.mod ?? ''}`;
       const existing = this.towers.get(t.slotIdx);
       if (!existing || existing.key !== key) {
         if (existing) {
@@ -453,12 +554,40 @@ export class TowerRenderer {
       }
     }
 
-    while (this.synergyGroup.children.length > 0) {
-      const ch = this.synergyGroup.children.pop() as THREE.Mesh;
-      ch.geometry?.dispose();
-      (ch.material as THREE.Material)?.dispose();
+    // Update Elephant / Chef 5B-6B buff aura rings beneath allies
+    for (const vis of this.towers.values()) vis.buffRing.visible = false;
+    for (const src of list) {
+      if (src.type !== 'elephant' && !(src.type === 'chef' && (src.level === '5B' || src.level === '6B'))) {
+        continue;
+      }
+      const ss = BUILD_SLOTS[src.slotIdx];
+      const rad =
+        src.type === 'elephant'
+          ? (TOWER_DEFS.elephant.levels[src.level].range ?? 3.8)
+          : src.level === '6B'
+            ? 4.8
+            : 4.2;
+      for (const other of list) {
+        if (other.slotIdx === src.slotIdx || other.type === 'farm' || other.type === 'barracks') continue;
+        const os = BUILD_SLOTS[other.slotIdx];
+        if (gridDist(ss, os) <= rad) {
+          const ov = this.towers.get(other.slotIdx);
+          if (ov) ov.buffRing.visible = true;
+        }
+      }
     }
-    for (const syn of synergies) {
+
+    // Rebuild bold dual-layer Synergy links with sliding energy beads
+    for (const sv of this.synergyVisuals) {
+      this.synergyGroup.remove(sv.beam);
+      this.synergyGroup.remove(sv.bead);
+      (sv.beam.material as THREE.Material).dispose();
+      (sv.bead.material as THREE.Material).dispose();
+    }
+    this.synergyVisuals = [];
+
+    for (let i = 0; i < synergies.length; i++) {
+      const syn = synergies[i];
       const sa = BUILD_SLOTS[syn.slotA];
       const sb = BUILD_SLOTS[syn.slotB];
       if (!sa || !sb) continue;
@@ -466,20 +595,46 @@ export class TowerRenderer {
       const wb = gridToWorld(sb.gx, sb.gz);
       const dist = Math.hypot(wb.x - wa.x, wb.z - wa.z);
       const col = new THREE.Color(SYNERGY_DEFS[syn.id].color);
+
       const beam = new THREE.Mesh(
-        new THREE.PlaneGeometry(dist, 0.28),
+        this.unitGeoCache.beam,
         new THREE.MeshBasicMaterial({
           color: col,
           transparent: true,
           opacity: 0.78,
+          blending: THREE.AdditiveBlending,
           side: THREE.DoubleSide,
           depthWrite: false,
         }),
       );
       beam.rotation.x = -Math.PI / 2;
       beam.rotation.z = -Math.atan2(wb.z - wa.z, wb.x - wa.x);
-      beam.position.set((wa.x + wb.x) * 0.5, 0.14, (wa.z + wb.z) * 0.5);
+      beam.scale.set(dist, 1.0, 1.0);
+      beam.position.set((wa.x + wb.x) * 0.5, 0.16, (wa.z + wb.z) * 0.5);
+
+      const bead = new THREE.Mesh(
+        this.unitGeoCache.bead,
+        new THREE.MeshBasicMaterial({
+          color: 0xffffff,
+          transparent: true,
+          opacity: 0.95,
+          blending: THREE.AdditiveBlending,
+          depthWrite: false,
+        }),
+      );
+      bead.position.set(wa.x, 0.25, wa.z);
+
       this.synergyGroup.add(beam);
+      this.synergyGroup.add(bead);
+      this.synergyVisuals.push({
+        beam,
+        bead,
+        ax: wa.x,
+        az: wa.z,
+        bx: wb.x,
+        bz: wb.z,
+        phase: i * 0.37,
+      });
     }
   }
 
@@ -582,7 +737,7 @@ export class TowerRenderer {
       this.rangeCircle.visible = false;
       return;
     }
-    const rangeCells = towerType ? (TOWER_DEFS[towerType].levels[level].range ?? 4.5) : 4.5;
+    const rangeCells = towerType ? (TOWER_DEFS[towerType].levels[level].range ?? 4.6) : 4.6;
     const w = gridToWorld(slot.gx, slot.gz);
     this.rangeCircle.position.set(w.x, 0.14, w.z);
     const r = rangeCells * 2.0;
@@ -592,8 +747,7 @@ export class TowerRenderer {
   }
 
   /**
-   * Shows translucent 3D ghost tower + range circle + glowing potential synergy beams
-   * when hovering an empty build slot in [1–8] quick-build mode!
+   * Zero-GC build ghost + potential synergy preview lines (reuses preallocated beams!).
    */
   public setBuildGhost(
     slotIdx: number | null,
@@ -603,10 +757,8 @@ export class TowerRenderer {
     you: 1 | 2,
     isSolo: boolean,
   ): void {
-    while (this.previewSynGroup.children.length > 0) {
-      const ch = this.previewSynGroup.children.pop() as THREE.Mesh;
-      ch.geometry?.dispose();
-      (ch.material as THREE.Material)?.dispose();
+    for (let i = 0; i < this.previewBeamPool.length; i++) {
+      this.previewBeamPool[i].visible = false;
     }
 
     const occupied = slotIdx !== null && existingTowers.some((t) => t.slotIdx === slotIdx);
@@ -643,7 +795,7 @@ export class TowerRenderer {
             m.material = new THREE.MeshBasicMaterial({
               color: affordable ? 0x38bdf8 : 0xf43f5e,
               transparent: true,
-              opacity: 0.52,
+              opacity: 0.56,
               depthWrite: false,
             });
           }
@@ -655,7 +807,7 @@ export class TowerRenderer {
         new THREE.MeshBasicMaterial({
           color: affordable ? 0x22c55e : 0xef4444,
           transparent: true,
-          opacity: 0.35,
+          opacity: 0.38,
           depthWrite: false,
         }),
       );
@@ -670,8 +822,9 @@ export class TowerRenderer {
     this.ghostMesh.visible = true;
     this.showRangePreview(slotIdx, towerType, '1', affordable ? 0x38bdf8 : 0xf43f5e);
 
-    // Draw potential Synergy preview lines to nearby qualifying towers
-    for (const other of existingTowers) {
+    let bIdx = 0;
+    for (let i = 0; i < existingTowers.length && bIdx < MAX_PREVIEW_BEAMS; i++) {
+      const other = existingTowers[i];
       if (isSolo ? other.type === towerType : other.owner === you) continue;
       const os = BUILD_SLOTS[other.slotIdx];
       if (!os || gridDist(slot, os) > SYNERGY_RADIUS) continue;
@@ -679,20 +832,12 @@ export class TowerRenderer {
       if (!synId) continue;
       const ow = gridToWorld(os.gx, os.gz);
       const dist = Math.hypot(ow.x - w.x, ow.z - w.z);
-      const beam = new THREE.Mesh(
-        new THREE.PlaneGeometry(dist, 0.22),
-        new THREE.MeshBasicMaterial({
-          color: new THREE.Color(SYNERGY_DEFS[synId].color),
-          transparent: true,
-          opacity: 0.85,
-          side: THREE.DoubleSide,
-          depthWrite: false,
-        }),
-      );
-      beam.rotation.x = -Math.PI / 2;
+      const beam = this.previewBeamPool[bIdx++];
+      (beam.material as THREE.MeshBasicMaterial).color.set(SYNERGY_DEFS[synId].color);
       beam.rotation.z = -Math.atan2(ow.z - w.z, ow.x - w.x);
-      beam.position.set((w.x + ow.x) * 0.5, 0.2, (w.z + ow.z) * 0.5);
-      this.previewSynGroup.add(beam);
+      beam.scale.set(dist, 0.9, 1.0);
+      beam.position.set((w.x + ow.x) * 0.5, 0.22, (w.z + ow.z) * 0.5);
+      beam.visible = true;
     }
   }
 
@@ -718,7 +863,6 @@ export class TowerRenderer {
       );
       vis.turret.rotation.y += diff * Math.min(1, dt * 11);
 
-      // Gentle idle breathing + crisp firing recoil squash-and-stretch
       if (vis.recoil > 0) {
         vis.recoil = Math.max(0, vis.recoil - dt * 6.5);
         const kick = Math.sin(vis.recoil * Math.PI);
@@ -734,19 +878,30 @@ export class TowerRenderer {
         vis.floater.rotation.y += dt * 1.9;
         vis.floater.position.y += Math.sin(t * 3.1 + vis.slotIdx) * 0.0025;
       }
-      if (vis.satellites) {
-        vis.satellites.rotation.y += dt * 2.2;
-      }
+      if (vis.satellites) vis.satellites.rotation.y += dt * 2.4;
       if (vis.crown) {
-        vis.crown.rotation.y -= dt * 2.4;
-        vis.crown.position.y = 2.75 + Math.sin(t * 3.5 + vis.slotIdx) * 0.1;
+        vis.crown.rotation.y -= dt * 2.6;
+        vis.crown.position.y = 2.85 + Math.sin(t * 3.5 + vis.slotIdx) * 0.11;
+      }
+      if (vis.apexRing) {
+        vis.apexRing.rotation.z += dt * 2.2;
+        vis.apexRing.rotation.y += dt * 1.3;
       }
       if (vis.goldHalo) {
-        const pulse = 0.96 + Math.sin(t * 3.0 + vis.slotIdx) * 0.06;
+        const pulse = 0.96 + Math.sin(t * 3.2 + vis.slotIdx) * 0.07;
         vis.goldHalo.scale.set(pulse, pulse, 1);
       }
+      if (vis.buffRing.visible) {
+        const bp = 0.96 + Math.sin(t * 4.0 + vis.slotIdx) * 0.06;
+        vis.buffRing.scale.set(bp, bp, 1);
+      }
+      if (vis.modOrb) {
+        const ang = t * 2.6 + vis.slotIdx;
+        vis.modOrb.position.set(Math.cos(ang) * 0.92, 2.32 + Math.sin(t * 3.8) * 0.08, Math.sin(ang) * 0.92);
+        vis.modOrb.rotation.y += dt * 3.0;
+      }
       if (vis.ocSprite) {
-        vis.ocSprite.position.y = 3.35 + Math.sin(t * 4.0 + vis.slotIdx) * 0.08;
+        vis.ocSprite.position.y = 3.65 + Math.sin(t * 4.0 + vis.slotIdx) * 0.08;
       }
       if (vis.flag) {
         vis.flag.rotation.z = Math.sin(t * 3.4 + vis.slotIdx) * 0.06;
@@ -754,6 +909,18 @@ export class TowerRenderer {
       if (vis.lockSprite.visible) {
         vis.lockSprite.material.rotation += dt * 3.0;
       }
+    }
+
+    // Animate sliding energy beads along Co-op Synergy links!
+    for (let i = 0; i < this.synergyVisuals.length; i++) {
+      const sv = this.synergyVisuals[i];
+      const u = (t * 0.85 + sv.phase) % 1;
+      const bounce = u < 0.5 ? u * 2 : (1 - u) * 2;
+      sv.bead.position.set(
+        sv.ax + (sv.bx - sv.ax) * bounce,
+        0.26,
+        sv.az + (sv.bz - sv.az) * bounce,
+      );
     }
 
     for (const vis of this.meleeVisuals.values()) {

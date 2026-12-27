@@ -98,11 +98,14 @@ class WsClient {
         sessionStorage.setItem(`zoo_tok_${msg.roomId}`, msg.token);
         window.history.replaceState(null, '', `/r/${msg.roomId}`);
         store.setRoomJoined(msg);
+        this.engine?.setPlayerContext(msg.players[msg.you - 1]?.gold ?? 250, msg.you, msg.isSolo);
         audioManager.playSfx('ready', 0.65);
         break;
 
       case 'snap': {
         const hasBoss = !!msg.boss;
+        const myGold = msg.players[store.you - 1]?.gold ?? 0;
+        this.engine?.setPlayerContext(myGold, store.you, msg.isSolo);
         this.engine?.applySnapshot(
           msg.enemies,
           msg.melee,
@@ -115,7 +118,6 @@ class WsClient {
         );
         audioManager.setBgmContext(msg.wave, hasBoss);
 
-        // Trigger dramatic 2.2s Boss Entrance banner when a new Boss steps onto the map
         if (msg.boss && msg.boss.id !== this.lastBossId) {
           this.lastBossId = msg.boss.id;
           const def = ENEMY_DEFS[msg.boss.typeIdx];
@@ -155,16 +157,22 @@ class WsClient {
       case 'vfx_event':
         this.engine?.handleVfxEvents(msg.events);
         for (const ev of msg.events) {
-          if (ev.k === 'levelup' && (ev.kind === '5A' || ev.kind === '5B')) {
+          if (ev.k === 'levelup' && (ev.kind === '6A' || ev.kind === '6B')) {
+            store.triggerClimaxBanner(
+              'TỐI THƯỢNG GIÁNG THẾ!',
+              ev.sub ? `${ev.sub} đã thức tỉnh tuyệt kỹ Cấp 6!` : 'Tháp đã đạt Cấp 6 Tối Thượng!',
+              'gold',
+            );
+          } else if (ev.k === 'levelup' && (ev.kind === '5A' || ev.kind === '5B')) {
             store.triggerClimaxBanner(
               'HUYỀN THOẠI GIÁNG THẾ!',
-              ev.sub ? `${ev.sub} đã mở khóa tuyệt kỹ tối thượng!` : 'Tháp đã đạt Cấp 5 Huyền Thoại!',
+              ev.sub ? `${ev.sub} đã mở khóa tuyệt kỹ Cấp 5!` : 'Tháp đã đạt Cấp 5 Huyền Thoại!',
               'gold',
             );
           } else if (ev.k === 'sync_ult') {
             store.triggerClimaxBanner(
               'ĐẠI HỘI SỞ THÚ!',
-              '+50% ST hỗn hợp • Giải khóa mọi tháp • Hồi 100% HP Cận chiến!',
+              '+60% ST hỗn hợp • Giải khóa mọi tháp • Hồi 100% HP Cận chiến!',
               'purple',
             );
           } else if (ev.k === 'bounty') {

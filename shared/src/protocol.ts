@@ -1,6 +1,6 @@
 import type { SynergyLink } from './damageMath.js';
 import type { TechBranch, PlayerTechState } from './defs/tech.js';
-import type { TargetMode, TowerLevel, TowerType, UpgradeTarget } from './defs/towers.js';
+import type { TargetMode, TowerLevel, TowerMod, TowerType, UpgradeTarget } from './defs/towers.js';
 import type { BountyKind } from './defs/waves.js';
 
 // Status bitmask flags for compact EnemyTuple
@@ -73,6 +73,7 @@ export interface TowerNetState {
   type: TowerType;
   level: TowerLevel;
   overclock: number;
+  mod: TowerMod | null;
   invested: number;
   totalDmg: number;
   targetMode: TargetMode;
@@ -129,6 +130,13 @@ export interface VfxEventItem {
   k:
     | 'proj'
     | 'chain'
+    | 'beam'
+    | 'slash'
+    | 'shield_block'
+    | 'farm_coins'
+    | 'heal_beam'
+    | 'shatter'
+    | 'mod_equip'
     | 'boom'
     | 'dmg'
     | 'gold'
@@ -165,6 +173,7 @@ export type ClientMessage =
   | { type: 'set_speed'; speed: 1 | 2 }
   | { type: 'tower_build'; slotIdx: number; towerType: TowerType }
   | { type: 'tower_upgrade'; slotIdx: number; targetLevel: UpgradeTarget }
+  | { type: 'tower_equip_mod'; slotIdx: number; mod: TowerMod }
   | { type: 'tower_sell'; slotIdx: number }
   | { type: 'upgrade_tech'; branch: TechBranch }
   | { type: 'gate_repair' }

@@ -2,248 +2,402 @@ import { describe, it } from 'node:test';
 import assert from 'node:assert/strict';
 import {
   GLOBAL_TECH_COSTS,
-  LANE_LENGTH_A,
   TOWER_DEFS,
+  TOWER_MOD_DEFS,
   TOWER_ORDER,
   WAVE_DEFS,
+  getNextUpgradeTargets,
   getOverclockCost,
-  getScaledEnemyMaxHp,
+  getTowerTier,
+  type TechBranch,
   type TowerLevel,
+  type TowerMod,
+  type TowerType,
+  type UpgradeTarget,
 } from '@zoo/shared';
 import { Simulation } from '../server/src/Simulation.js';
 
-function rawDps(type: keyof typeof TOWER_DEFS, level: TowerLevel): number {
-  const s = TOWER_DEFS[type].levels[level];
-  if (type === 'barracks') {
-    return (s.unitCount ?? 1) * (s.unitDmg ?? 0) * (s.unitAps ?? 1);
-  }
-  if (type === 'elephant') {
-    return (s.waveDmg ?? 0) / Math.max(1, s.waveInterval ?? 5);
-  }
-  if (type === 'farm') return 0;
-  let mult = 1.0;
-  if (type === 'squirrel' && (level === '3A' || level === '4A' || level === '5A')) {
-    // Approximate 1.5 enemies hit per cluster average
-    return ((s.damage ?? 0) + (s.clusterCount ?? 0) * (s.clusterDmg ?? 0) * 0.45) * (s.aps ?? 1);
-  }
-  if (type === 'unicorn' && (level === '1' || level === '2' || level === '3A' || level === '4A' || level === '5A')) {
-    mult = Math.min(2.6, 1 + ((s.chainTargets ?? 1) - 1) * 0.25);
-  }
-  if (type === 'bunny' && (level === '3B' || level === '4B' || level === '5B')) {
-    mult = 1.25; // ramp factor
-  }
-  return (s.damage ?? 0) * (s.aps ?? 1) * mult;
+interface BuildAction {
+  owner: 1 | 2;
+  slot: number;
+  type: TowerType;
+  target: TowerLevel;
+  mod?: TowerMod;
 }
 
-function runBossScenario(opts: {
+interface WaveReport {
+  won: boolean;
+  endWave: number;
+  gateHp: number;
+  goldByMilestone: Record<number, { p1: number; p2: number; spent1: number; spent2: number }>;
+  bossProgressPct: Record<number, number>;
+  bossKilled: Record<number, boolean>;
+}
+
+function getNextStepToward(cur: TowerLevel, goal: TowerLevel): UpgradeTarget | null {
+  if (cur === goal) return null;
+  const targets = getNextUpgradeTargets(cur);
+  if (targets.includes(goal)) return goal;
+  if (cur === '1') return '2';
+  if (cur === '2') {
+    const br = goal.endsWith('A') ? '3A' : '3B';
+    return br;
+  }
+  const br = goal.endsWith('A') ? 'A' : 'B';
+  const curTier = getTowerTier(cur);
+  if (curTier === 3) return `4${br}` as UpgradeTarget;
+  if (curTier === 4) return `5${br}` as UpgradeTarget;
+  if (curTier === 5) return `6${br}` as UpgradeTarget;
+  return null;
+}
+
+function runFull20Wave(opts: {
   isSolo: boolean;
-  bossTypeIdx: number;
-  wave: number;
-  setup: (sim: Simulation) => void;
-  useUltAtSec?: number;
-}): { killed: boolean; progressAtEnd: number; elapsedSec: number } {
+  plan: BuildAction[];
+  techPlan: Array<{ owner: 1 | 2; branch: TechBranch; minTier: number }>;
+  autoOverclock?: boolean;
+  useUlt?: boolean;
+  skipEarlyCall?: boolean;
+}): WaveReport {
   const sim = new Simulation({ send: () => {} }, () => 0.5);
+  sim.players[0].connected = true;
+  sim.players[1].connected = true;
   sim.startGame(opts.isSolo);
-  sim.players[0].gold = 99999;
-  sim.players[1].gold = 99999;
-  sim.wave = opts.wave;
-  sim.phase = 'wave';
-  opts.setup(sim);
 
-  const lane: 0 | 1 = opts.bossTypeIdx === 9 ? 1 : 0;
-  const boss = sim.spawnEnemy(opts.bossTypeIdx, lane, 0);
-  let elapsed = 0;
-  let ultUsed = false;
+  const goldByMilestone: WaveReport['goldByMilestone'] = {};
+  const bossProgressPct: Record<number, number> = {};
+  const bossKilled: Record<number, boolean> = {};
+  let lastSeenWave = 1;
+  const activeBossMaxProg = new Map<number, { wave: number; maxProg: number; hp: number }>();
 
-  for (let tick = 0; tick < 800; tick++) {
-    elapsed += 0.1;
-    if (opts.useUltAtSec && !ultUsed && elapsed >= opts.useUltAtSec && boss.hp > 0) {
-      ultUsed = true;
-      sim.castUltimate(1, 'carrot_rain', boss.gx, boss.gz);
-      if (opts.isSolo) sim.castUltimate(1, 'unicorn_storm', boss.gx + 0.5, boss.gz);
-      else sim.castUltimate(2, 'unicorn_storm', boss.gx + 0.5, boss.gz);
+  const trySpend = () => {
+    const activeOwners: (1 | 2)[] = opts.isSolo ? [1] : [1, 2];
+
+    for (const owner of activeOwners) {
+      let didSpend = true;
+      let guard = 0;
+      while (didSpend && guard++ < 40) {
+        didSpend = false;
+        const p = sim.players[owner - 1];
+
+        // 1. Follow prioritized build/upgrade/mod plan strictly in order!
+        for (const step of opts.plan) {
+          if (step.owner !== owner) continue;
+          const existing = sim.getTowers().get(step.slot);
+          if (!existing) {
+            if (p.gold >= TOWER_DEFS[step.type].cost) {
+              if (sim.buildTower(owner, step.slot, step.type) === null) {
+                didSpend = true;
+                break;
+              }
+            } else {
+              // Save gold for this priority build slot in early game
+              if (sim.wave <= 8 && sim.getTowers().size < 6) break;
+            }
+          } else {
+            const nextLv = getNextStepToward(existing.level, step.target);
+            if (nextLv && nextLv !== 'overclock') {
+              const cost = TOWER_DEFS[existing.type].levels[nextLv].upgradeCost;
+              if (p.gold >= cost) {
+                if (sim.upgradeTower(owner, step.slot, nextLv) === null) {
+                  didSpend = true;
+                  break;
+                }
+              }
+            } else if (step.mod && !existing.mod && getTowerTier(existing.level) >= 3) {
+              if (p.gold >= TOWER_MOD_DEFS[step.mod].cost) {
+                if (sim.equipTowerMod(owner, step.slot, step.mod) === null) {
+                  didSpend = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+        if (didSpend) continue;
+
+        // 2. Global Tech upgrades up to target tiers
+        for (const tp of opts.techPlan) {
+          if (tp.owner !== owner) continue;
+          const cur = p.tech[tp.branch];
+          if (cur < tp.minTier) {
+            const cost = GLOBAL_TECH_COSTS[cur];
+            if (cost !== undefined && p.gold >= cost) {
+              if (sim.upgradeTech(owner, tp.branch) === null) {
+                didSpend = true;
+                break;
+              }
+            }
+          }
+        }
+        if (didSpend) continue;
+
+        // 3. Optional Overclock +1..+5 late-game gold sink
+        if (opts.autoOverclock) {
+          for (const t of sim.getTowers().values()) {
+            if (!opts.isSolo && t.owner !== owner) continue;
+            if (t.type === 'farm') continue;
+            if (getTowerTier(t.level) === 6) {
+              const ocCost = getOverclockCost(t.overclock);
+              if (ocCost !== null && p.gold >= ocCost) {
+                if (sim.upgradeTower(owner, t.slot, 'overclock') === null) {
+                  didSpend = true;
+                  break;
+                }
+              }
+            }
+          }
+        }
+      }
     }
+  };
+
+  for (let tick = 0; tick < 22000; tick++) {
+    if (sim.phase === 'won' || sim.phase === 'lost') break;
+
+    if (sim.phase === 'prep') {
+      trySpend();
+      if (!opts.skipEarlyCall) {
+        sim.readyWave(1);
+        if (!opts.isSolo) sim.readyWave(2);
+      }
+    }
+
     sim.stepSim(0.1);
-    if (boss.hp <= 0) {
-      return { killed: boss.progress < 1, progressAtEnd: boss.progress, elapsedSec: elapsed };
-    }
-  }
-  return { killed: false, progressAtEnd: boss.progress, elapsedSec: elapsed };
-}
 
-function upgradeTo(sim: Simulation, owner: 1 | 2, slot: number, type: keyof typeof TOWER_DEFS, level: TowerLevel) {
-  assert.equal(sim.buildTower(owner, slot, type), null);
-  const path: TowerLevel[] =
-    level === '1'
-      ? []
-      : level === '2'
-        ? ['2']
-        : level === '3A' || level === '3B'
-          ? ['2', level]
-          : level === '4A'
-            ? ['2', '3A', '4A']
-            : level === '4B'
-              ? ['2', '3B', '4B']
-              : level === '5A'
-                ? ['2', '3A', '4A', '5A']
-                : ['2', '3B', '4B', '5B'];
-  for (const step of path) {
-    assert.equal(sim.upgradeTower(owner, slot, step), null);
-  }
-}
-
-describe('Quantitative Balance Audit (Buff/Nerf Diagnostics)', () => {
-  it('checks DPS/Gold parity across attacking towers & Farm ROI >= 2.0 waves', () => {
-    const t5Ratios: Array<{ name: string; ratio: number }> = [];
-    for (const type of TOWER_ORDER) {
-      if (type === 'farm' || type === 'elephant') continue;
-      for (const lv of ['5A', '5B'] as const) {
-        const d = rawDps(type, lv);
-        const c = TOWER_DEFS[type].levels[lv].totalCost;
-        t5Ratios.push({ name: `${type}.${lv}`, ratio: d / c });
+    // Track Boss max road progress
+    for (const e of sim.getEnemies()) {
+      if (e.isBoss) {
+        const rec = activeBossMaxProg.get(e.id) ?? { wave: sim.wave, maxProg: 0, hp: e.hp };
+        rec.maxProg = Math.max(rec.maxProg, e.progress);
+        rec.hp = e.hp;
+        activeBossMaxProg.set(e.id, rec);
       }
     }
-    console.log('[Balance] T5 DPS/Gold:', t5Ratios.map((x) => `${x.name}=${x.ratio.toFixed(3)}`).join(', '));
-    // Verify branch parity (no T5 tower/branch should be uselessly weak)
-    for (const r of t5Ratios) {
-      assert.ok(r.ratio >= 0.04, `${r.name} DPS/Gold too low: ${r.ratio.toFixed(3)}`);
+
+    // Spend during wave too (so Farms/kills immediately fund upgrades)
+    if (tick % 10 === 0) trySpend();
+
+    // Auto-cast Ultimates on Boss or large wave clusters
+    if (opts.useUlt && sim.phase === 'wave' && tick % 5 === 0) {
+      const enemies = sim.getEnemies();
+      const boss = enemies.find((e) => e.isBoss && e.hp > 0);
+      const target = boss ?? (enemies.length >= 12 ? enemies.reduce((a, b) => (a.progress > b.progress ? a : b)) : null);
+      if (target) {
+        if (opts.isSolo) {
+          if (sim.players[0].ultCd1 <= 0 && sim.players[0].ultCd2 <= 0 && target.progress >= 0.35) {
+            sim.castUltimate(1, 'carrot_rain', target.gx, target.gz);
+            sim.castUltimate(1, 'unicorn_storm', target.gx, target.gz);
+          } else if (sim.players[0].ultCd1 <= 0 && (boss ? boss.shieldMagic > 0 : target.progress >= 0.55)) {
+            sim.castUltimate(1, 'carrot_rain', target.gx, target.gz);
+          } else if (sim.players[0].ultCd2 <= 0 && (boss ? boss.shieldPhys > 0 : target.progress >= 0.55)) {
+            sim.castUltimate(1, 'unicorn_storm', target.gx, target.gz);
+          }
+        } else {
+          if (sim.players[0].ultCd1 <= 0 && sim.players[1].ultCd1 <= 0 && target.progress >= 0.32) {
+            sim.castUltimate(1, 'carrot_rain', target.gx, target.gz);
+            sim.castUltimate(2, 'unicorn_storm', target.gx, target.gz);
+          } else if (sim.players[0].ultCd1 <= 0 && boss && boss.shieldMagic > 0) {
+            sim.castUltimate(1, 'carrot_rain', target.gx, target.gz);
+          } else if (sim.players[1].ultCd1 <= 0 && boss && boss.shieldPhys > 0) {
+            sim.castUltimate(2, 'unicorn_storm', target.gx, target.gz);
+          }
+        }
+      }
     }
 
-    // Farm ROI check (assuming ~35s average wave duration)
+    if (sim.wave !== lastSeenWave || sim.phase === 'won' || sim.phase === 'lost') {
+      const cleared = sim.phase === 'won' ? 20 : lastSeenWave;
+      if (cleared === 5 || cleared === 10 || cleared === 15 || cleared === 20) {
+        goldByMilestone[cleared] = {
+          p1: Math.round(sim.players[0].gold),
+          p2: Math.round(sim.players[1].gold),
+          spent1: Math.round(sim.players[0].goldSpent),
+          spent2: Math.round(sim.players[1].goldSpent),
+        };
+      }
+      lastSeenWave = sim.wave;
+    }
+  }
+
+  for (const [, rec] of activeBossMaxProg) {
+    bossProgressPct[rec.wave] = Math.round(rec.maxProg * 1000) / 10;
+    bossKilled[rec.wave] = rec.maxProg < 0.999 && sim.gateHp > 0;
+  }
+
+  return {
+    won: sim.phase === 'won',
+    endWave: sim.wave,
+    gateHp: sim.gateHp,
+    goldByMilestone,
+    bossProgressPct,
+    bossKilled,
+  };
+}
+
+function makeCoopTacticalPlan(): BuildAction[] {
+  return [
+    // Opening defense covering Confluence + North/South early bends
+    { owner: 1, slot: 24, type: 'bunny', target: '6A', mod: 'boss_slayer' },
+    { owner: 2, slot: 25, type: 'unicorn', target: '6B', mod: 'boss_slayer' },
+    { owner: 1, slot: 26, type: 'squirrel', target: '6B', mod: 'pierce' },
+    { owner: 2, slot: 27, type: 'deer', target: '6B', mod: 'rapid' },
+    // Early Farm investment (moderate, no hyper-inflation)
+    { owner: 1, slot: 28, type: 'barracks', target: '5A', mod: 'rapid' },
+    { owner: 2, slot: 29, type: 'farm', target: '4A' },
+    { owner: 1, slot: 30, type: 'elephant', target: '5A', mod: 'rapid' },
+    { owner: 2, slot: 31, type: 'chef', target: '5A', mod: 'rapid' },
+    // Secondary choke firepower (Synergy pairs C9/C10, C11/C12, C13/C14)
+    { owner: 1, slot: 32, type: 'unicorn', target: '5A', mod: 'pierce' },
+    { owner: 2, slot: 33, type: 'bunny', target: '5B', mod: 'rapid' },
+    { owner: 1, slot: 34, type: 'deer', target: '5A', mod: 'rapid' },
+    { owner: 2, slot: 35, type: 'squirrel', target: '5A', mod: 'pierce' },
+    { owner: 1, slot: 36, type: 'barracks', target: '4B', mod: 'pierce' },
+    { owner: 2, slot: 37, type: 'elephant', target: '4B' },
+    // North & South early slowdown/damage
+    { owner: 1, slot: 9, type: 'squirrel', target: '4A' },
+    { owner: 2, slot: 21, type: 'unicorn', target: '4A' },
+  ];
+}
+
+function makeSoloTacticalPlan(): BuildAction[] {
+  return [
+    { owner: 1, slot: 24, type: 'bunny', target: '6A', mod: 'boss_slayer' },
+    { owner: 1, slot: 25, type: 'unicorn', target: '6B', mod: 'boss_slayer' },
+    { owner: 1, slot: 26, type: 'squirrel', target: '6B', mod: 'pierce' },
+    { owner: 1, slot: 27, type: 'deer', target: '6B', mod: 'rapid' },
+    { owner: 1, slot: 28, type: 'barracks', target: '5A', mod: 'rapid' },
+    { owner: 1, slot: 29, type: 'farm', target: '4A' },
+    { owner: 1, slot: 30, type: 'elephant', target: '5A', mod: 'rapid' },
+    { owner: 1, slot: 31, type: 'chef', target: '5A', mod: 'rapid' },
+    { owner: 1, slot: 32, type: 'unicorn', target: '5A', mod: 'pierce' },
+    { owner: 1, slot: 33, type: 'bunny', target: '5B', mod: 'rapid' },
+    { owner: 1, slot: 34, type: 'squirrel', target: '5A', mod: 'pierce' },
+    { owner: 1, slot: 35, type: 'deer', target: '5A' },
+  ];
+}
+
+describe('Full 20-Wave Quantitative Balance & Economy Simulation', () => {
+  it('prints DPS/Gold parity & Farm ROI across all 8 towers', () => {
+    const t6Ratios = TOWER_ORDER.filter((t) => t !== 'farm' && t !== 'elephant').flatMap((t) =>
+      (['6A', '6B'] as const).map((lv) => {
+        const s = TOWER_DEFS[t].levels[lv];
+        const dps =
+          t === 'barracks'
+            ? (s.unitCount ?? 1) * (s.unitDmg ?? 0) * (s.unitAps ?? 1)
+            : (s.damage ?? 0) * (s.aps ?? 1);
+        return `${t}.${lv}=${(dps / s.totalCost).toFixed(3)}`;
+      }),
+    );
+    console.log('[Balance] T6 base DPS/Gold:', t6Ratios.join(', '));
+
     const f1 = TOWER_DEFS.farm.levels['1'];
-    const goldPerWaveF1 = (35 / (f1.incomeInterval ?? 11)) * (f1.incomeGold ?? 14) + (f1.waveBonus ?? 28);
-    const roiWavesF1 = f1.totalCost / goldPerWaveF1;
-    console.log(`[Balance] Farm T1 income/wave=${goldPerWaveF1.toFixed(1)}G, ROI=${roiWavesF1.toFixed(2)} waves`);
-    assert.ok(roiWavesF1 >= 1.3 && roiWavesF1 <= 3.2, `Farm T1 ROI out of healthy range: ${roiWavesF1}`);
-  });
+    const waveGold = (40 / (f1.incomeInterval ?? 13)) * (f1.incomeGold ?? 10) + (f1.waveBonus ?? 16);
+    const roiWaves = f1.totalCost / waveGold;
+    console.log(`[Balance] Farm T1 gold/wave=${waveGold.toFixed(1)}G, ROI=${roiWaves.toFixed(2)} waves`);
+    assert.ok(roiWaves >= 2.0 && roiWaves <= 4.0, `Farm T1 ROI unhealthy: ${roiWaves.toFixed(2)}`);
 
-  it('verifies 20-Wave economy vs deep late-game gold sinks (no wasted surplus)', () => {
-    let killGold = 0;
-    let clearGoldPerPlayer = 0;
+    // Check total 20-wave swarm density & no-farm gold budget
+    let totalEnemies = 0;
+    let totalKillGold = 0;
+    let clearPerPlayer = 0;
     for (const w of WAVE_DEFS) {
-      clearGoldPerPlayer += w.clearBonusPerPlayer;
+      clearPerPlayer += w.clearBonusPerPlayer;
       for (const g of w.groups) {
+        totalEnemies += g.count;
         if (g.typeIdx <= 7) {
-          const bounty = [10, 12, 20, 18, 28, 24, 32, 45][g.typeIdx] ?? 15;
-          killGold += g.count * bounty;
+          totalKillGold += g.count * [6, 7, 11, 10, 15, 13, 18, 24][g.typeIdx];
         }
       }
     }
-    const perPlayerNoFarm = 250 + Math.round(killGold / 2) + clearGoldPerPlayer;
-    const oneTechMax = GLOBAL_TECH_COSTS.reduce((a, b) => a + b, 0); // 2020G per branch
-    const fourTechMax = oneTechMax * 4; // 8080G
-    const threeT5Towers = 1450 + 1590 + 1640; // 4680G
-    const sinkTotal = threeT5Towers + fourTechMax + getOverclockCost(0) + getOverclockCost(1);
-
+    const avgPerPlayerNoFarm = 250 + Math.round(totalKillGold / 2) + clearPerPlayer + 120 + 180 + 260;
+    const maxTech1 = GLOBAL_TECH_COSTS.reduce((a, b) => a + b, 0);
     console.log(
-      `[Balance] 20W Co-op gold/player (no farm)=${perPlayerNoFarm}G | With 2 Farms≈${perPlayerNoFarm + 2400}G | Sinks(3×T5 + 4×Tech5 + OC2)=${sinkTotal}G`,
+      `[Balance] 20W totalEnemies=${totalEnemies} | NoFarmGold/player=${avgPerPlayerNoFarm}G | 1×Tech6=${maxTech1}G | 1×T6≈2800G`,
     );
-    // Players can afford multiple T5s & high Tech, while sinks remain meaningfully larger so gold never stalls
-    assert.ok(perPlayerNoFarm + 2400 >= 5000, 'Players must earn enough to experience T4–T5 & Tech');
-    assert.ok(sinkTotal > perPlayerNoFarm + 2400, 'Gold sinks must exceed 20W income so players always have upgrades');
+    assert.ok(totalEnemies >= 900, `Expected massive 20W total enemy count, got ${totalEnemies}`);
   });
 
-  it('validates real headless TTK & damage-type counterplay for all 4 Bosses (Co-op)', () => {
-    // Boss 1 (W5): Balanced Co-op team (P1 Bunny 2 + Squirrel 2, P2 Unicorn 2 + Deer 1)
-    const b1Bal = runBossScenario({
+  it('Scenario 1 (Anti-Spam): Shallow build & All-Phys T4 spam MUST LOSE before Wave 20', () => {
+    const shallowPlan: BuildAction[] = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((s, i) => ({
+      owner: (i % 2 === 0 ? 1 : 2) as 1 | 2,
+      slot: s,
+      type: i % 2 === 0 ? 'bunny' : 'squirrel',
+      target: '2',
+    }));
+    const repShallow = runFull20Wave({
       isSolo: false,
-      bossTypeIdx: 8,
-      wave: 5,
-      useUltAtSec: 12,
-      setup: (sim) => {
-        upgradeTo(sim, 1, 4, 'bunny', '2');
-        upgradeTo(sim, 1, 6, 'squirrel', '2');
-        upgradeTo(sim, 2, 5, 'unicorn', '2');
-        upgradeTo(sim, 2, 7, 'deer', '1');
-      },
+      plan: shallowPlan,
+      techPlan: [],
+      useUlt: false,
     });
-    // Boss 1 (W5): Skewed ALL-STVL team (struggles against Phys Shield!)
-    const b1Skew = runBossScenario({
+    console.log('[Balance] Shallow Build result:', { won: repShallow.won, endWave: repShallow.endWave, gateHp: repShallow.gateHp });
+    assert.equal(repShallow.won, false, 'Shallow build MUST lose before beating Wave 20!');
+
+    // Scenario 1B: Dedicated All-Phys spam (upgraded to T4, NO magic, NO slow, NO barracks)
+    const physSpam: BuildAction[] = [24, 25, 26, 27, 28, 29, 30, 31, 32, 33].map((s, i) => ({
+      owner: (i % 2 === 0 ? 1 : 2) as 1 | 2,
+      slot: s,
+      type: i % 2 === 0 ? 'bunny' : 'squirrel',
+      target: '4A',
+    }));
+    const repPhys = runFull20Wave({
       isSolo: false,
-      bossTypeIdx: 8,
-      wave: 5,
-      setup: (sim) => {
-        upgradeTo(sim, 1, 4, 'bunny', '2');
-        upgradeTo(sim, 1, 6, 'squirrel', '2');
-        upgradeTo(sim, 2, 5, 'bunny', '2');
-        upgradeTo(sim, 2, 7, 'squirrel', '1');
-      },
+      plan: physSpam,
+      techPlan: [],
+      useUlt: false,
     });
+    console.log('[Balance] All-Phys T4 Spam result:', { won: repPhys.won, endWave: repPhys.endWave, gateHp: repPhys.gateHp });
+    assert.equal(repPhys.won, false, 'All-Phys T4 spam MUST lose before beating Wave 20!');
+  });
 
-    // Boss 2 (W10): Balanced T3 team
-    const b2Bal = runBossScenario({
+  it('Scenario 2 (Co-op 2P Tactical 20W): MUST WIN with tight gold (<1000G leftover) & dramatic Boss pacing', () => {
+    const rep = runFull20Wave({
       isSolo: false,
-      bossTypeIdx: 9,
-      wave: 10,
-      useUltAtSec: 10,
-      setup: (sim) => {
-        upgradeTo(sim, 1, 13, 'bunny', '3A');
-        upgradeTo(sim, 1, 15, 'squirrel', '3B');
-        upgradeTo(sim, 2, 12, 'unicorn', '3B');
-        upgradeTo(sim, 2, 14, 'deer', '3B');
-      },
+      plan: makeCoopTacticalPlan(),
+      techPlan: [
+        { owner: 1, branch: 'phys', minTier: 4 },
+        { owner: 1, branch: 'ult', minTier: 3 },
+        { owner: 1, branch: 'melee', minTier: 2 },
+        { owner: 2, branch: 'magic', minTier: 4 },
+        { owner: 2, branch: 'ult', minTier: 3 },
+        { owner: 2, branch: 'phys', minTier: 2 },
+      ],
+      autoOverclock: true,
+      useUlt: true,
     });
+    console.log('[Balance] Co-op 2P Tactical:', JSON.stringify(rep));
+    assert.equal(rep.won, true, `Co-op Tactical MUST win W20 (lost at W${rep.endWave}, hp=${rep.gateHp})`);
+    for (const bw of [5, 10, 15, 20]) {
+      const pct = rep.bossProgressPct[bw] ?? 0;
+      assert.ok(pct >= 55 && pct <= 94, `Co-op Boss W${bw} pacing out of tense band (55–94%): ${pct}%`);
+    }
+    const w20 = rep.goldByMilestone[20];
+    assert.ok(w20, 'Missing W20 gold milestone');
+    assert.ok(w20.p1 < 1000 && w20.p2 < 1000, `Excess leftover gold at W20: P1=${w20.p1}G P2=${w20.p2}G (must be < 1000G)`);
+  });
 
-    // Boss 3 (W15): Balanced T4 + Tech 2 team
-    const b3Bal = runBossScenario({
-      isSolo: false,
-      bossTypeIdx: 10,
-      wave: 15,
-      useUltAtSec: 10,
-      setup: (sim) => {
-        for (let i = 0; i < 2; i++) {
-          sim.upgradeTech(1, 'phys');
-          sim.upgradeTech(2, 'magic');
-        }
-        upgradeTo(sim, 1, 4, 'bunny', '4A');
-        upgradeTo(sim, 1, 6, 'squirrel', '4B');
-        upgradeTo(sim, 2, 5, 'unicorn', '4B');
-        upgradeTo(sim, 2, 7, 'deer', '4B');
-        upgradeTo(sim, 1, 16, 'barracks', '3A');
-        upgradeTo(sim, 2, 17, 'elephant', '3A');
-      },
+  it('Scenario 3 (Solo 1P Tactical 20W): MUST WIN with tight gold (<1000G leftover) & dramatic Boss pacing', () => {
+    const rep = runFull20Wave({
+      isSolo: true,
+      plan: makeSoloTacticalPlan(),
+      techPlan: [
+        { owner: 1, branch: 'phys', minTier: 4 },
+        { owner: 1, branch: 'magic', minTier: 4 },
+        { owner: 1, branch: 'ult', minTier: 3 },
+        { owner: 1, branch: 'melee', minTier: 2 },
+      ],
+      autoOverclock: true,
+      useUlt: true,
     });
-
-    // Boss 4 (W20): Balanced T5 + Tech 4 team
-    const b4Bal = runBossScenario({
-      isSolo: false,
-      bossTypeIdx: 11,
-      wave: 20,
-      useUltAtSec: 12,
-      setup: (sim) => {
-        for (let i = 0; i < 4; i++) {
-          sim.upgradeTech(1, 'phys');
-          sim.upgradeTech(1, 'ult');
-          sim.upgradeTech(2, 'magic');
-          sim.upgradeTech(2, 'ult');
-        }
-        upgradeTo(sim, 1, 4, 'bunny', '5A');
-        upgradeTo(sim, 1, 6, 'squirrel', '5B');
-        upgradeTo(sim, 2, 5, 'unicorn', '5B');
-        upgradeTo(sim, 2, 7, 'deer', '5B');
-        upgradeTo(sim, 1, 16, 'chef', '5A');
-        upgradeTo(sim, 2, 17, 'elephant', '5A');
-      },
-    });
-
-    console.log('[Balance] Boss TTK results:', {
-      b1Bal: { killed: b1Bal.killed, pct: `${(b1Bal.progressAtEnd * 100).toFixed(1)}%`, sec: +b1Bal.elapsedSec.toFixed(1) },
-      b1Skew: { killed: b1Skew.killed, pct: `${(b1Skew.progressAtEnd * 100).toFixed(1)}%`, sec: +b1Skew.elapsedSec.toFixed(1) },
-      b2Bal: { killed: b2Bal.killed, pct: `${(b2Bal.progressAtEnd * 100).toFixed(1)}%`, sec: +b2Bal.elapsedSec.toFixed(1) },
-      b3Bal: { killed: b3Bal.killed, pct: `${(b3Bal.progressAtEnd * 100).toFixed(1)}%`, sec: +b3Bal.elapsedSec.toFixed(1) },
-      b4Bal: { killed: b4Bal.killed, pct: `${(b4Bal.progressAtEnd * 100).toFixed(1)}%`, sec: +b4Bal.elapsedSec.toFixed(1) },
-      laneCells: LANE_LENGTH_A,
-      w20YetiHp: getScaledEnemyMaxHp(7, 20, false),
-    });
-
-    assert.ok(b1Bal.killed, 'Balanced team must defeat Boss 1');
-    assert.ok(b2Bal.killed, 'Balanced team must defeat Boss 2');
-    assert.ok(b3Bal.killed, 'Balanced team must defeat Boss 3');
-    assert.ok(b4Bal.killed, 'Balanced team must defeat Boss 4');
-    // Counterplay check: skewed team takes longer or leaks further
-    assert.ok(
-      !b1Skew.killed || b1Skew.progressAtEnd > b1Bal.progressAtEnd || b1Skew.elapsedSec > b1Bal.elapsedSec,
-      'All-STVL team must perform worse against Boss 1 Phys Shield than balanced team',
-    );
+    console.log('[Balance] Solo 1P Tactical:', JSON.stringify(rep));
+    assert.equal(rep.won, true, `Solo Tactical MUST win W20 (lost at W${rep.endWave}, hp=${rep.gateHp})`);
+    for (const bw of [5, 10, 15, 20]) {
+      const pct = rep.bossProgressPct[bw] ?? 0;
+      assert.ok(pct >= 55 && pct <= 94, `Solo Boss W${bw} pacing out of tense band (55–94%): ${pct}%`);
+    }
+    const w20 = rep.goldByMilestone[20];
+    assert.ok(w20, 'Missing Solo W20 gold milestone');
+    assert.ok(w20.p1 < 1000, `Excess Solo leftover gold at W20: ${w20.p1}G (must be < 1000G)`);
   });
 });

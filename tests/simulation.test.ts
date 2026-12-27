@@ -20,8 +20,8 @@ function makeSim() {
   return { sim, msgs };
 }
 
-describe('Headless 10Hz Simulation — Pathing, Barracks, Bosses, Sync Ult, Solo & Endless', () => {
-  it('moves enemies cleanly across full 26-cell Lane A and Lane B', () => {
+describe('Headless 10Hz Simulation — 36-cell Pathing, Barracks, Bosses, Sync Ult, Solo & Endless', () => {
+  it('moves enemies cleanly across full 36-cell Lane A and Lane B', () => {
     assert.equal(polylineLength(WAYPOINTS_LANE_A), LANE_LENGTH_A);
     assert.equal(polylineLength(WAYPOINTS_LANE_B), LANE_LENGTH_B);
 
@@ -29,13 +29,13 @@ describe('Headless 10Hz Simulation — Pathing, Barracks, Bosses, Sync Ult, Solo
     sim.startGame(false);
     sim.phase = 'wave';
     sim.spawnEnemy(0, 0, 0);
-    sim.spawnEnemy(7, 1, 0); // Yeti (-2 gateHp)
+    sim.spawnEnemy(7, 1, 0);
 
-    for (let i = 0; i < 400; i++) {
+    for (let i = 0; i < 450; i++) {
       sim.stepSim(0.1);
       if (sim.gateHp < 20 && sim.getEnemies().length === 0) break;
     }
-    assert.equal(sim.gateHp, 17); // -1 hyena -2 yeti
+    assert.equal(sim.gateHp, 17);
   });
 
   it('blocks enemies with Barracks, reduces respawn with Farm 3B, and stops Train Ram with Buffalo 3A', () => {
@@ -44,17 +44,16 @@ describe('Headless 10Hz Simulation — Pathing, Barracks, Bosses, Sync Ult, Solo
     sim.players[0].gold = 10000;
     sim.players[1].gold = 10000;
 
-    // Place Barracks at C1 (10,7) and Farm 3B nearby at C3 (13,6)? Distance is sqrt(10)=3.16 <= 5.2
-    assert.equal(sim.buildTower(1, 16, 'barracks'), null);
-    assert.equal(sim.upgradeTower(1, 16, '2'), null);
-    assert.equal(sim.upgradeTower(1, 16, '3A'), null);
-    assert.equal(sim.buildTower(2, 18, 'farm'), null);
-    assert.equal(sim.upgradeTower(2, 18, '2'), null);
-    assert.equal(sim.upgradeTower(2, 18, '3B'), null);
+    // C1 (11,7) and C2 (11,9) — distance 2.0 cells
+    assert.equal(sim.buildTower(1, 24, 'barracks'), null);
+    assert.equal(sim.upgradeTower(1, 24, '2'), null);
+    assert.equal(sim.upgradeTower(1, 24, '3A'), null);
+    assert.equal(sim.buildTower(2, 25, 'farm'), null);
+    assert.equal(sim.upgradeTower(2, 25, '2'), null);
+    assert.equal(sim.upgradeTower(2, 25, '3B'), null);
 
-    // Spawn Boss 3 right on top of Buffalo 3A during ramming state
     sim.phase = 'wave';
-    const b3 = sim.spawnEnemy(10, 0, 0.35);
+    const b3 = sim.spawnEnemy(10, 0, 0.45);
     const u = sim.getMeleeUnits()[0];
     b3.gx = u.gx;
     b3.gz = u.gz;
@@ -65,28 +64,24 @@ describe('Headless 10Hz Simulation — Pathing, Barracks, Bosses, Sync Ult, Solo
     assert.ok(u.immuneCd > 0, 'Buffalo 3A immunity enters cooldown');
   });
 
-  it('triggers Boss 1, 2, 3, and 4 shield phases and breaks shields for stun + %HP loss', () => {
+  it('triggers Boss 1, 2, 3, and 4 shield phases and breaks shields cleanly', () => {
     const { sim } = makeSim();
     sim.startGame(false);
     sim.phase = 'wave';
 
-    // Boss 1: 60% HP Phys Shield
     const b1 = sim.spawnEnemy(8, 0, 0.2);
     b1.hp = b1.maxHp * 0.55;
     sim.stepSim(0.1);
-    assert.ok(b1.shieldPhys > 0, 'Boss 1 should activate Phys Shield at <= 60% HP');
+    assert.ok(b1.shieldPhys > 0, 'Boss 1 should activate Phys Shield');
 
-    // Cast Unicorn Storm directly on Boss 1 (strips 40% shield + magic hits)
     assert.equal(sim.castUltimate(2, 'unicorn_storm', b1.gx, b1.gz), null);
     assert.ok(b1.shieldPhys < b1.shieldPhysMax);
 
-    // Boss 2: 70% HP Magic Shield
     const b2 = sim.spawnEnemy(9, 1, 0.2);
     b2.hp = b2.maxHp * 0.65;
     sim.stepSim(0.1);
-    assert.ok(b2.shieldMagic > 0, 'Boss 2 should activate Magic Shield at <= 70% HP');
+    assert.ok(b2.shieldMagic > 0, 'Boss 2 should activate Magic Shield');
 
-    // Boss 3: 75% Phys, 35% Magic
     const b3 = sim.spawnEnemy(10, 0, 0.2);
     b3.hp = b3.maxHp * 0.7;
     sim.stepSim(0.1);
@@ -95,7 +90,6 @@ describe('Headless 10Hz Simulation — Pathing, Barracks, Bosses, Sync Ult, Solo
     sim.stepSim(0.1);
     assert.ok(b3.shieldMagic > 0, 'Boss 3 P2 should activate Magic Shield');
 
-    // Boss 4: 70% Dual Shield
     const b4 = sim.spawnEnemy(11, 0, 0.2);
     b4.hp = b4.maxHp * 0.65;
     sim.stepSim(0.1);
@@ -108,10 +102,10 @@ describe('Headless 10Hz Simulation — Pathing, Barracks, Bosses, Sync Ult, Solo
     sim.players[0].gold = 5000;
     sim.phase = 'wave';
 
-    assert.equal(sim.buildTower(1, 16, 'barracks'), null);
-    assert.equal(sim.buildTower(1, 17, 'bunny'), null);
-    const bunny = sim.getTowers().get(17)!;
-    bunny.lockReason = 1; // Frozen by Boss 4 drone!
+    assert.equal(sim.buildTower(1, 24, 'barracks'), null);
+    assert.equal(sim.buildTower(1, 25, 'bunny'), null);
+    const bunny = sim.getTowers().get(25)!;
+    bunny.lockReason = 1;
     bunny.lockTimer = 6.0;
 
     const unit = sim.getMeleeUnits()[0];
@@ -126,19 +120,18 @@ describe('Headless 10Hz Simulation — Pathing, Barracks, Bosses, Sync Ult, Solo
     assert.equal(unit.hp, unit.maxHp, 'Sync Ult must heal melee to 100%');
   });
 
-  it('applies Solo scaling (75% HP, Boss 4 shields -35%, dual Ults) & Endless Mode W21+', () => {
-    assert.equal(getScaledEnemyMaxHp(0, 1, true), Math.round(getScaledEnemyMaxHp(0, 1, false) * 0.75));
-    assert.equal(getScaledBossShield(5200, true, true), Math.round(5200 * 0.65));
+  it('applies Solo scaling (68% HP, Boss 4 shields 62%, 400G start, dual Ults) & Endless W21+', () => {
+    assert.equal(getScaledEnemyMaxHp(0, 1, true), Math.round(getScaledEnemyMaxHp(0, 1, false) * 0.68));
+    assert.equal(getScaledBossShield(26000, true, true), Math.round(26000 * 0.62));
 
     const { sim } = makeSim();
     sim.startGame(true);
-    assert.equal(sim.players[0].gold, 360);
-    assert.equal(sim.castUltimate(1, 'carrot_rain', 10, 8), null);
-    assert.equal(sim.castUltimate(1, 'unicorn_storm', 10, 8), null);
+    assert.equal(sim.players[0].gold, 400);
+    assert.equal(sim.castUltimate(1, 'carrot_rain', 12, 8), null);
+    assert.equal(sim.castUltimate(1, 'unicorn_storm', 12, 8), null);
     assert.equal(sim.players[0].ultCd1, ULT_COOLDOWN_SOLO);
     assert.equal(sim.players[0].ultCd2, ULT_COOLDOWN_SOLO);
 
-    // Endless mode after winning Wave 20
     sim.phase = 'won';
     sim.wave = 20;
     assert.equal(sim.continueEndless(), null);

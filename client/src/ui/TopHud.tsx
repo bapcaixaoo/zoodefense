@@ -14,7 +14,6 @@ import {
   VolumeX,
 } from 'lucide-react';
 import {
-  TECH_BRANCH_ORDER,
   getEarlyCallBonus,
   getGateRepairCost,
   getGateShieldCost,
@@ -25,19 +24,26 @@ import { wsClient } from '../net/WsClient';
 import { useGameStore } from '../store/gameStore';
 
 export function TopHud({ onToggleFullscreen }: { onToggleFullscreen: () => void }) {
-  const you = useGameStore((s) => s.you);
   const isSolo = useGameStore((s) => s.isSolo);
   const phase = useGameStore((s) => s.phase);
   const wave = useGameStore((s) => s.wave);
   const endlessMode = useGameStore((s) => s.endlessMode);
-  const prepLeft = useGameStore((s) => s.prepLeft);
+  const prepLeftSec = useGameStore((s) => s.prepLeftSec);
   const speed = useGameStore((s) => s.speed);
   const gateHp = useGameStore((s) => s.gateHp);
   const maxGateHp = useGameStore((s) => s.maxGateHp);
   const gateShields = useGameStore((s) => s.gateShields);
   const maxGateShields = useGameStore((s) => s.maxGateShields);
   const gateRepairCount = useGameStore((s) => s.gateRepairCount);
-  const players = useGameStore((s) => s.players);
+  const myGold = useGameStore((s) => s.myGold);
+  const allyGold = useGameStore((s) => s.allyGold);
+  const allySlot = useGameStore((s) => s.allySlot);
+  const myReadyWave = useGameStore((s) => s.myReadyWave);
+  const allyReadyWave = useGameStore((s) => s.allyReadyWave);
+  const myTechPhys = useGameStore((s) => s.myTechPhys);
+  const myTechMagic = useGameStore((s) => s.myTechMagic);
+  const myTechMelee = useGameStore((s) => s.myTechMelee);
+  const myTechUlt = useGameStore((s) => s.myTechUlt);
   const sfxMuted = useGameStore((s) => s.sfxMuted);
   const sfxVolume = useGameStore((s) => s.sfxVolume);
   const bgmMuted = useGameStore((s) => s.bgmMuted);
@@ -47,14 +53,10 @@ export function TopHud({ onToggleFullscreen }: { onToggleFullscreen: () => void 
   const setBgm = useGameStore((s) => s.setBgm);
   const toggleModal = useGameStore((s) => s.toggleModal);
 
-  const me = players[you - 1];
-  const ally = players[you === 1 ? 1 : 0];
-  const myGold = me?.gold ?? 0;
   const earlyBonus = getEarlyCallBonus(Math.max(1, wave));
 
-  // Notify player with a glowing dot when they can afford ANY Tech or Gate upgrade
-  const canAffordTech = TECH_BRANCH_ORDER.some((b) => {
-    const c = getTechUpgradeCost(me?.tech?.[b] ?? 0);
+  const canAffordTech = [myTechPhys, myTechMagic, myTechMelee, myTechUlt].some((lvl) => {
+    const c = getTechUpgradeCost(lvl);
     return c !== null && myGold >= c;
   });
   const shieldCost = getGateShieldCost(gateShields);
@@ -86,7 +88,6 @@ export function TopHud({ onToggleFullscreen }: { onToggleFullscreen: () => void 
           </span>
         </div>
 
-        {/* 3 Gate Energy Shield pips */}
         <div className="flex items-center gap-0.5" title={`Khiên Cổng: ${gateShields}/${maxGateShields}`}>
           {Array.from({ length: maxGateShields }, (_, i) => (
             <Shield
@@ -107,7 +108,7 @@ export function TopHud({ onToggleFullscreen }: { onToggleFullscreen: () => void 
           {phase === 'prep' && (
             <>
               <span className="rounded-lg bg-sky-500/20 px-1.5 py-0.5 text-[11px] font-bold text-sky-300 tabular-nums">
-                {Math.ceil(prepLeft)}s
+                {prepLeftSec}s
               </span>
               <button
                 onClick={() => {
@@ -115,15 +116,15 @@ export function TopHud({ onToggleFullscreen }: { onToggleFullscreen: () => void 
                   audioManager.playSfx('wave_horn', 0.7);
                 }}
                 className={`btn-tactile rounded-xl px-2.5 py-1 text-[11px] font-extrabold cursor-pointer ${
-                  me?.readyWave
+                  myReadyWave
                     ? 'bg-emerald-700 text-emerald-100'
                     : 'bg-emerald-400 text-slate-950'
                 }`}
               >
-                {me?.readyWave
+                {myReadyWave
                   ? isSolo
                     ? 'Đang gọi...'
-                    : `Sẵn sàng (${(me?.readyWave ? 1 : 0) + (ally?.readyWave ? 1 : 0)}/2)`
+                    : `Sẵn sàng (${(myReadyWave ? 1 : 0) + (allyReadyWave ? 1 : 0)}/2)`
                   : `Gọi +${earlyBonus}G [↵]`}
               </button>
             </>
@@ -172,7 +173,7 @@ export function TopHud({ onToggleFullscreen }: { onToggleFullscreen: () => void 
           <>
             <div className="h-4 w-px bg-slate-600/70" />
             <span className="text-[11px] text-slate-300 tabular-nums">
-              P{ally?.slot}: <b className="text-amber-200">{(ally?.gold ?? 0).toLocaleString()}G</b>
+              P{allySlot}: <b className="text-amber-200">{allyGold.toLocaleString()}G</b>
             </span>
             <button
               onClick={() => wsClient.send({ type: 'send_gold', amount: 50 })}

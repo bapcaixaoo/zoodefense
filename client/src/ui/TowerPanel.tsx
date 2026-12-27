@@ -1,9 +1,12 @@
-import { ArrowUpCircle, Flag, Sparkles, Trash2, X, Zap } from 'lucide-react';
+import { ArrowUpCircle, Flag, Gem, Sparkles, Trash2, X, Zap } from 'lucide-react';
 import {
   BUILD_SLOTS,
+  MAX_OVERCLOCK,
   SELL_REFUND_RATE,
   SYNERGY_DEFS,
   TOWER_DEFS,
+  TOWER_MOD_DEFS,
+  TOWER_MOD_ORDER,
   TOWER_ORDER,
   getOverclockCost,
   getTowerTier,
@@ -25,6 +28,7 @@ const TIER_BADGE: Record<number, { label: string; cls: string }> = {
   3: { label: 'Cấp 3', cls: 'bg-amber-500/30 text-amber-200 border border-amber-400/60' },
   4: { label: 'Cấp 4 • Đại Sư', cls: 'bg-cyan-400/30 text-cyan-100 border border-cyan-300/70' },
   5: { label: 'Cấp 5 • Huyền Thoại', cls: 'bg-yellow-400 text-slate-950 font-black' },
+  6: { label: 'Cấp 6 • Tối Thượng', cls: 'bg-gradient-to-r from-rose-500 to-amber-400 text-white font-black' },
 };
 
 export function TowerPanel() {
@@ -33,7 +37,7 @@ export function TowerPanel() {
   const synergies = useGameStore((s) => s.synergies);
   const you = useGameStore((s) => s.you);
   const isSolo = useGameStore((s) => s.isSolo);
-  const players = useGameStore((s) => s.players);
+  const myGold = useGameStore((s) => s.myGold);
   const selectSlot = useGameStore((s) => s.selectSlot);
   const startRallyMode = useGameStore((s) => s.startRallyMode);
   const mode = useGameStore((s) => s.mode);
@@ -43,7 +47,6 @@ export function TowerPanel() {
   if (!slot) return null;
 
   const tower = towers.find((t) => t.slotIdx === selectedSlot);
-  const myGold = players[you - 1]?.gold ?? 0;
 
   if (!tower) {
     return (
@@ -94,7 +97,7 @@ export function TowerPanel() {
   const branchSuffix = tower.level.endsWith('A') ? 'A' : 'B';
 
   return (
-    <div className="fixed right-2 top-16 z-20 w-[296px] hud-glass rounded-2xl p-3.5 text-xs space-y-2.5">
+    <div className="fixed right-2 top-16 z-20 w-[304px] max-h-[78vh] overflow-y-auto hud-glass rounded-2xl p-3.5 text-xs space-y-2.5">
       <div className="flex items-start justify-between gap-2">
         <div className="min-w-0">
           <div className="flex items-center gap-1.5 flex-wrap">
@@ -105,7 +108,7 @@ export function TowerPanel() {
             <span className="font-display font-extrabold text-sm text-white truncate">{stats.title}</span>
             {tower.overclock > 0 && (
               <span className="rounded-md bg-yellow-400 text-slate-950 px-1.5 py-0.5 text-[10px] font-black tabular-nums">
-                +{tower.overclock}
+                +{tower.overclock}/{MAX_OVERCLOCK}
               </span>
             )}
           </div>
@@ -149,6 +152,50 @@ export function TowerPanel() {
         </div>
       )}
 
+      {/* Tower Mod / Rune Selector (1-click, unlocked at Tier 3+) */}
+      {isOwner && tier >= 3 && (
+        <div className="rounded-xl bg-slate-900/75 border border-slate-700/80 p-2 space-y-1.5">
+          <div className="flex items-center justify-between text-[10px] font-bold uppercase tracking-wider text-sky-300">
+            <span className="flex items-center gap-1">
+              <Gem className="w-3 h-3" /> Ấn Ký Tháp (chọn 1)
+            </span>
+            {tower.mod && (
+              <span style={{ color: TOWER_MOD_DEFS[tower.mod].color }}>
+                {TOWER_MOD_DEFS[tower.mod].name}
+              </span>
+            )}
+          </div>
+          <div className="grid grid-cols-3 gap-1">
+            {TOWER_MOD_ORDER.map((modId) => {
+              const md = TOWER_MOD_DEFS[modId];
+              const equipped = tower.mod === modId;
+              const afford = myGold >= md.cost;
+              return (
+                <button
+                  key={modId}
+                  disabled={equipped || !afford}
+                  onClick={() =>
+                    wsClient.send({ type: 'tower_equip_mod', slotIdx: tower.slotIdx, mod: modId })
+                  }
+                  title={md.desc}
+                  className={`btn-tactile rounded-lg px-1.5 py-1.5 text-[10px] font-bold border text-center cursor-pointer disabled:opacity-50 ${
+                    equipped
+                      ? 'bg-slate-800 border-white text-white'
+                      : 'bg-slate-800/85 border-slate-600/70 text-slate-200'
+                  }`}
+                  style={equipped ? { borderColor: md.color } : undefined}
+                >
+                  <div style={{ color: md.color }}>{md.shortName}</div>
+                  <div className="text-[9px] text-yellow-300 tabular-nums">
+                    {equipped ? 'ĐANG DÙNG' : `${md.cost}G`}
+                  </div>
+                </button>
+              );
+            })}
+          </div>
+        </div>
+      )}
+
       {isOwner ? (
         <div className="space-y-2">
           {tower.type === 'barracks' && (
@@ -185,7 +232,6 @@ export function TowerPanel() {
             </div>
           )}
 
-          {/* Tier 1 -> 2 */}
           {tower.level === '1' && (
             <button
               disabled={myGold < def.levels['2'].upgradeCost}
@@ -201,7 +247,6 @@ export function TowerPanel() {
             </button>
           )}
 
-          {/* Tier 2 -> 3A [Q] / 3B [E] */}
           {tower.level === '2' && (
             <div className="space-y-1.5">
               {(['3A', '3B'] as const).map((br) => {
@@ -233,7 +278,6 @@ export function TowerPanel() {
             </div>
           )}
 
-          {/* Tier 3 -> Tier 4 Đại Sư */}
           {(tower.level === '3A' || tower.level === '3B') && (() => {
             const target = `4${branchSuffix}` as '4A' | '4B';
             const st = def.levels[target];
@@ -254,7 +298,6 @@ export function TowerPanel() {
             );
           })()}
 
-          {/* Tier 4 -> Tier 5 Huyền Thoại */}
           {(tower.level === '4A' || tower.level === '4B') && (() => {
             const target = `5${branchSuffix}` as '5A' | '5B';
             const st = def.levels[target];
@@ -277,10 +320,31 @@ export function TowerPanel() {
             );
           })()}
 
-          {/* Tier 5 -> Infinite Overclock */}
-          {(tower.level === '5A' || tower.level === '5B') && (
+          {(tower.level === '5A' || tower.level === '5B') && (() => {
+            const target = `6${branchSuffix}` as '6A' | '6B';
+            const st = def.levels[target];
+            return (
+              <button
+                disabled={myGold < st.upgradeCost}
+                onClick={() =>
+                  wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: target })
+                }
+                className="btn-tactile w-full rounded-xl p-2.5 text-left border-2 border-rose-400 bg-gradient-to-r from-rose-600/45 via-amber-500/35 to-rose-600/45 disabled:opacity-45 cursor-pointer"
+              >
+                <div className="flex justify-between font-black text-amber-100 text-[11px]">
+                  <span className="flex items-center gap-1">
+                    <Zap className="w-3.5 h-3.5 text-yellow-300" /> [U] Cấp 6 Tối Thượng
+                  </span>
+                  <span className="text-yellow-300 tabular-nums">{st.upgradeCost}G</span>
+                </div>
+                <div className="text-[10px] text-rose-100 mt-0.5 leading-snug">{st.desc}</div>
+              </button>
+            );
+          })()}
+
+          {(tower.level === '6A' || tower.level === '6B') && (
             <button
-              disabled={myGold < nextOcCost}
+              disabled={nextOcCost === null || myGold < nextOcCost}
               onClick={() =>
                 wsClient.send({
                   type: 'tower_upgrade',
@@ -291,9 +355,12 @@ export function TowerPanel() {
               className="btn-tactile w-full flex items-center justify-between rounded-xl bg-gradient-to-r from-amber-400 to-yellow-300 disabled:opacity-45 text-slate-950 font-black px-3 py-2 cursor-pointer"
             >
               <span className="flex items-center gap-1">
-                <Zap className="w-4 h-4" /> Quá Tải +{tower.overclock + 1} [U]
+                <Zap className="w-4 h-4" />
+                {nextOcCost === null
+                  ? `Quá Tải Tối Đa (+${MAX_OVERCLOCK})`
+                  : `Quá Tải +${tower.overclock + 1}/${MAX_OVERCLOCK} [U]`}
               </span>
-              <span className="tabular-nums">{nextOcCost}G</span>
+              {nextOcCost !== null && <span className="tabular-nums">{nextOcCost}G</span>}
             </button>
           )}
 
@@ -310,7 +377,7 @@ export function TowerPanel() {
         </div>
       ) : (
         <div className="text-[10px] text-slate-400 italic text-center">
-          Tháp của đồng đội (chỉ xem chỉ số &amp; Synergy).
+          Tháp của đồng đội (chỉ xem chỉ số, Ấn Ký &amp; Synergy).
         </div>
       )}
     </div>

@@ -20,7 +20,9 @@ const CAT_STRIPE: Record<string, string> = {
 export function BottomHud() {
   const you = useGameStore((s) => s.you);
   const isSolo = useGameStore((s) => s.isSolo);
-  const players = useGameStore((s) => s.players);
+  const gold = useGameStore((s) => s.myGold);
+  const myUltCd1Sec = useGameStore((s) => s.myUltCd1Sec);
+  const myUltCd2Sec = useGameStore((s) => s.myUltCd2Sec);
   const pendingBuildType = useGameStore((s) => s.pendingBuildType);
   const mode = useGameStore((s) => s.mode);
   const syncWin = useGameStore((s) => s.syncWin);
@@ -30,8 +32,6 @@ export function BottomHud() {
   const cancelMode = useGameStore((s) => s.cancelMode);
 
   const [hovered, setHovered] = useState<TowerType | null>(null);
-  const me = players[you - 1];
-  const gold = me?.gold ?? 0;
 
   const canSyncCarrot = !!syncWin && syncWin.ultKind !== 'carrot_rain' && (isSolo || you === 1);
   const canSyncUnicorn = !!syncWin && syncWin.ultKind !== 'unicorn_storm' && (isSolo || you === 2);
@@ -57,7 +57,7 @@ export function BottomHud() {
           <span>{isCarrot ? 'Mưa Cà Rốt' : 'Bão Kỳ Lân'}</span>
         </div>
         <span className="text-[9px] opacity-95 mt-0.5 tabular-nums">
-          {ready ? (isSyncReady ? 'SPACE: ĐẠI HỘI!' : '[SPACE] Sẵn sàng') : `Hồi ${Math.ceil(cd)}s`}
+          {ready ? (isSyncReady ? 'SPACE: ĐẠI HỘI!' : '[SPACE] Sẵn sàng') : `Hồi ${cd}s`}
         </span>
       </button>
     );
@@ -87,7 +87,6 @@ export function BottomHud() {
       )}
 
       <div className="flex flex-wrap items-end justify-center gap-2 pointer-events-auto">
-        {/* 8 Tower Cards with bold [1]..[8] Laptop Hotkeys */}
         <div className="hud-glass flex items-center gap-1.5 rounded-2xl p-1.5">
           {TOWER_ORDER.map((type, idx) => {
             const def = TOWER_DEFS[type];
@@ -107,9 +106,7 @@ export function BottomHud() {
                       : 'bg-slate-900/70 border-slate-700/60 opacity-55'
                 }`}
               >
-                {/* Top category stripe */}
                 <div className={`absolute top-0 left-0 right-0 h-1 ${CAT_STRIPE[def.category]}`} />
-                {/* Big hotkey badge */}
                 <span className="absolute top-1 left-1 rounded bg-slate-950/90 border border-slate-500/70 px-1 text-[9px] font-black text-amber-300 leading-tight">
                   {idx + 1}
                 </span>
@@ -126,14 +123,12 @@ export function BottomHud() {
           })}
         </div>
 
-        {/* Ultimate Buttons */}
         <div className="hud-glass flex items-center gap-1.5 rounded-2xl p-1.5">
-          {(isSolo || you === 1) && renderUltBtn('carrot_rain', me?.ultCd1 ?? 0, canSyncCarrot)}
+          {(isSolo || you === 1) && renderUltBtn('carrot_rain', myUltCd1Sec, canSyncCarrot)}
           {(isSolo || you === 2) &&
-            renderUltBtn('unicorn_storm', isSolo ? (me?.ultCd2 ?? 0) : (me?.ultCd1 ?? 0), canSyncUnicorn)}
+            renderUltBtn('unicorn_storm', isSolo ? myUltCd2Sec : myUltCd1Sec, canSyncUnicorn)}
         </div>
 
-        {/* 4 Ping 3D Buttons */}
         <div className="hud-glass flex items-center gap-1 rounded-2xl p-1.5">
           {PING_BTNS.map((p) => (
             <button

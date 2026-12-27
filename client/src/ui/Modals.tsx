@@ -2,13 +2,18 @@ import { useState } from 'react';
 import { Award, Infinity as InfinityIcon, Trophy, X } from 'lucide-react';
 import {
   ENEMY_DEFS,
+  GATE_REPAIR_BASE_COST,
+  GATE_REPAIR_STEP_COST,
+  GATE_SHIELD_COSTS,
   GLOBAL_TECH_COSTS,
   GLOBAL_TECH_DEFS,
-  OVERCLOCK_BASE_COST,
-  OVERCLOCK_STEP_COST,
+  MAX_OVERCLOCK,
+  OVERCLOCK_COSTS,
   SYNERGY_DEFS,
   TECH_BRANCH_ORDER,
   TOWER_DEFS,
+  TOWER_MOD_DEFS,
+  TOWER_MOD_ORDER,
   TOWER_ORDER,
 } from '@zoo/shared';
 import { audioManager, type BgmTrackMode } from '../engine/AudioManager';
@@ -29,7 +34,7 @@ export function EncyclopediaModal() {
         <div className="flex items-center justify-between px-4 py-3 border-b border-slate-700">
           <div className="flex flex-wrap gap-1.5">
             {([
-              ['towers', '8 Tháp (C1–C5)'],
+              ['towers', '8 Tháp (C1–C6 & Ấn Ký)'],
               ['enemies', '8 Quái & 4 Boss'],
               ['synergy', '4 Synergy'],
               ['tech', 'Nghiên Cứu & Cổng'],
@@ -65,10 +70,10 @@ export function EncyclopediaModal() {
                   </div>
                   <div className="text-slate-300 text-[11px] mt-0.5">{d.summary}</div>
                   <div className="text-[10px] text-amber-200/90 mt-1">
-                    <b>5A:</b> {d.levels['5A'].title} — {d.levels['5A'].tier5Passive}
+                    <b>6A:</b> {d.levels['6A'].title} — {d.levels['6A'].tier5Passive}
                   </div>
                   <div className="text-[10px] text-rose-200/90">
-                    <b>5B:</b> {d.levels['5B'].title} — {d.levels['5B'].tier5Passive}
+                    <b>6B:</b> {d.levels['6B'].title} — {d.levels['6B'].tier5Passive}
                   </div>
                   <div className="text-sky-300 text-[10px] mt-0.5">Synergy: {d.synergyHint}</div>
                 </div>
@@ -109,12 +114,21 @@ export function EncyclopediaModal() {
             <div className="space-y-2.5">
               <div className="rounded-xl bg-slate-900/75 border border-yellow-400/50 p-3">
                 <div className="font-extrabold text-yellow-300">
-                  Cường Hóa Quá Tải (Overclock +1, +2, +3...)
+                  Cường Hóa Quá Tải (Overclock +1..+{MAX_OVERCLOCK})
                 </div>
                 <div className="text-[11px] text-slate-200 mt-0.5">
-                  Tháp Cấp 5 vẫn nâng cấp vô hạn ({OVERCLOCK_BASE_COST}G, +{OVERCLOCK_STEP_COST}G/bậc).
-                  Mỗi bậc tăng +15% ST (+18% HP/ST cận chiến, +15% sản lượng Nông Trại) &amp; +5% Tốc đánh.
+                  Tháp Cấp 6 có thể Quá Tải tối đa {MAX_OVERCLOCK} bậc ({OVERCLOCK_COSTS.join(' / ')}G).
+                  Mỗi bậc tăng +12% ST (+14% HP/ST cận chiến, +10% sản lượng Nông Trại) &amp; +4% Tốc đánh.
                 </div>
+              </div>
+              <div className="rounded-xl bg-slate-900/75 border border-sky-400/50 p-3 space-y-1">
+                <div className="font-extrabold text-sky-300">Ấn Ký Tháp (Gắn từ Cấp 3+)</div>
+                {TOWER_MOD_ORDER.map((id) => (
+                  <div key={id} className="text-[11px] text-slate-200">
+                    <b style={{ color: TOWER_MOD_DEFS[id].color }}>{TOWER_MOD_DEFS[id].name} ({TOWER_MOD_DEFS[id].cost}G):</b>{' '}
+                    {TOWER_MOD_DEFS[id].desc}
+                  </div>
+                ))}
               </div>
               {TECH_BRANCH_ORDER.map((b) => {
                 const td = GLOBAL_TECH_DEFS[b];
@@ -136,8 +150,8 @@ export function EncyclopediaModal() {
               <div className="rounded-xl bg-slate-900/75 border border-emerald-400/50 p-3">
                 <div className="font-extrabold text-emerald-300">Gia Cố Cổng Sở Thú (Dùng Chung)</div>
                 <div className="text-[11px] text-slate-200 mt-0.5">
-                  Sửa Cổng (+2 HP, tối đa 20 HP): 150G (+75G mỗi lần). Khiên Năng Lượng (tối đa 3 lớp):
-                  250G / 400G / 600G — chặn 100% ST quái thường hoặc giảm 50% ST Boss.
+                  Sửa Cổng (+2 HP, tối đa 20 HP): {GATE_REPAIR_BASE_COST}G (+{GATE_REPAIR_STEP_COST}G mỗi lần). Khiên Năng Lượng (tối đa 3 lớp):{' '}
+                  {GATE_SHIELD_COSTS.join(' / ')}G — chặn 100% ST quái thường hoặc giảm 50% ST Boss.
                 </div>
               </div>
             </div>

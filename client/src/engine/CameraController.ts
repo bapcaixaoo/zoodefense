@@ -1,26 +1,25 @@
 import * as THREE from 'three';
 
 /**
- * Single locked tactical camera that automatically frames 100% of the map
- * (both lanes, all 24 build slots, river, spawns, and Zoo Gate) inside the
- * safe viewport band between TopHud and BottomHud on any aspect ratio
- * (1366x768, 16:9, 16:10, Fullscreen). No pan, zoom, rotate, or presets!
+ * Single locked tactical camera auto-fitted for the expanded 26x18 map
+ * (52x36 world units, all 38 build slots, river, spawns, and Zoo Gate)
+ * across 1366x768, 16:9, 16:10, and Fullscreen with HUD clearance.
  */
 export class CameraController {
   public readonly camera: THREE.PerspectiveCamera;
-  private readonly baseTarget = new THREE.Vector3(0, 0, 1.4);
-  private readonly basePos = new THREE.Vector3(0, 29, 25);
+  private readonly baseTarget = new THREE.Vector3(0, 0, 1.8);
+  private readonly basePos = new THREE.Vector3(0, 36, 28);
   private shakeIntensity = 0;
   private shakeDuration = 0;
   private shakeTimeLeft = 0;
 
-  // Map safe bounds in world units (GRID 22x16, TILE_SIZE 2.0 => x in [-21,21], z in [-15,15])
-  private readonly pitchRad = THREE.MathUtils.degToRad(52);
-  private readonly halfSpanX = 22.8;
-  private readonly halfSpanZ = 16.4;
+  // Expanded map safe bounds (GRID 26x18, TILE_SIZE 2.0 => x in [-25,25], z in [-17,17])
+  private readonly pitchRad = THREE.MathUtils.degToRad(54);
+  private readonly halfSpanX = 27.0;
+  private readonly halfSpanZ = 18.8;
 
   constructor(aspect: number, dom: HTMLElement) {
-    this.camera = new THREE.PerspectiveCamera(40, Math.max(0.5, aspect), 0.5, 220);
+    this.camera = new THREE.PerspectiveCamera(40, Math.max(0.5, aspect), 0.5, 260);
     dom.addEventListener('contextmenu', this.preventContext);
     this.fitLockedPose(aspect);
     this.applyImmediate();
@@ -37,18 +36,16 @@ export class CameraController {
     const sinP = Math.sin(this.pitchRad);
     const cosP = Math.cos(this.pitchRad);
 
-    // Extra padding accounts for TopHud & BottomHud bars on laptop screens
-    const hudPadFactorV = 1.24;
-    const hudPadFactorH = 1.07;
+    // Extra margin accounts for TopHud & BottomHud bars on laptop screens
+    const hudPadFactorV = 1.26;
+    const hudPadFactorH = 1.08;
 
-    // Approximate distance required vertically and horizontally so full board fits cleanly
     const projectedHalfZ = this.halfSpanZ * sinP;
-    const distV = (projectedHalfZ * hudPadFactorV) / tanV + this.halfSpanZ * cosP * 0.35;
+    const distV = (projectedHalfZ * hudPadFactorV) / tanV + this.halfSpanZ * cosP * 0.36;
     const distH = (this.halfSpanX * hudPadFactorH) / tanH;
-    const dist = Math.max(30, Math.max(distV, distH));
+    const dist = Math.max(36, Math.max(distV, distH));
 
-    // Slight +Z shift nudges the playable board gently upward, keeping BottomHud clear
-    const targetZ = safeAspect < 1.55 ? 2.1 : 1.7;
+    const targetZ = safeAspect < 1.55 ? 2.4 : 1.9;
     this.baseTarget.set(0, 0, targetZ);
     this.basePos.set(0, dist * sinP, targetZ + dist * cosP);
   }

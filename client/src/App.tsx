@@ -16,17 +16,13 @@ export default function App() {
   const containerRef = useRef<HTMLDivElement>(null);
   const engineRef = useRef<GameEngine | null>(null);
 
+  // Narrow selectors ONLY — zero 10Hz snapshot/hover re-renders in App!
   const phase = useGameStore((s) => s.phase);
   const selectedSlot = useGameStore((s) => s.selectedSlot);
-  const hoveredSlot = useGameStore((s) => s.hoveredSlot);
   const pendingBuildType = useGameStore((s) => s.pendingBuildType);
   const mode = useGameStore((s) => s.mode);
   const ultraLight = useGameStore((s) => s.ultraLight);
   const toasts = useGameStore((s) => s.toasts);
-  const towers = useGameStore((s) => s.towers);
-  const players = useGameStore((s) => s.players);
-  const you = useGameStore((s) => s.you);
-  const isSolo = useGameStore((s) => s.isSolo);
 
   useEffect(() => {
     if (!containerRef.current) return;
@@ -77,9 +73,6 @@ export default function App() {
             st.selectSlot(null);
           }
         },
-        onHoverSlot: (slotIdx) => {
-          useGameStore.getState().setHoveredSlot(slotIdx);
-        },
       },
       store.antialias,
       store.ultraLight,
@@ -98,34 +91,9 @@ export default function App() {
     engineRef.current?.setUltraLight(ultraLight);
   }, [ultraLight]);
 
-  // Ghost Preview 3D + Potential Synergy Beams + Selected Tower Range Circle
   useEffect(() => {
-    const engine = engineRef.current;
-    if (!engine) return;
-    const myGold = players[you - 1]?.gold ?? 0;
-
-    if (mode === 'build' && pendingBuildType) {
-      const affordable = myGold >= TOWER_DEFS[pendingBuildType].cost;
-      engine.setBuildGhost(hoveredSlot, pendingBuildType, affordable, towers, you, isSolo);
-      if (hoveredSlot === null) {
-        engine.setRangePreview(null);
-      }
-    } else {
-      engine.setBuildGhost(null, null, true, towers, you, isSolo);
-      if (selectedSlot !== null) {
-        const existing = towers.find((t) => t.slotIdx === selectedSlot);
-        if (existing) {
-          engine.setRangePreview(selectedSlot, existing.type, existing.level);
-        } else {
-          engine.setRangePreview(null);
-        }
-      } else {
-        engine.setRangePreview(null);
-      }
-    }
-
-    engine.setRallyHighlights(mode === 'rally' && selectedSlot !== null ? selectedSlot : null);
-  }, [selectedSlot, hoveredSlot, mode, pendingBuildType, towers, players, you, isSolo]);
+    engineRef.current?.setInteractionState(mode, pendingBuildType, selectedSlot);
+  }, [mode, pendingBuildType, selectedSlot]);
 
   const toggleFullscreen = () => {
     if (!document.fullscreenElement) {
@@ -135,7 +103,7 @@ export default function App() {
     }
   };
 
-  // Streamlined Laptop Hotkeys (no camera pan/rotate/preset clutter!)
+  // Streamlined Laptop Hotkeys (decoupled from render, reads getState() directly -> <1ms response!)
   useEffect(() => {
     const isTyping = (el: EventTarget | null) => {
       if (!(el instanceof HTMLElement)) return false;
@@ -149,7 +117,6 @@ export default function App() {
 
       const st = useGameStore.getState();
 
-      // Always-available global utilities
       if (e.code === 'KeyF') {
         toggleFullscreen();
         return;
@@ -168,7 +135,6 @@ export default function App() {
 
       if (st.phase === 'lobby' || st.phase === 'won' || st.phase === 'lost') return;
 
-      // 1-8: Instant tower blueprint pick!
       if (e.code.startsWith('Digit')) {
         const num = Number(e.code.slice(5));
         if (num >= 1 && num <= 8) {
@@ -183,13 +149,11 @@ export default function App() {
         }
       }
 
-      // T: Toggle Global Tech & Gate Fortification panel
       if (e.code === 'KeyT') {
         st.toggleModal('tech');
         return;
       }
 
-      // Enter: Call Wave Early / Ready Wave during prep
       if (e.code === 'Enter' && st.phase === 'prep') {
         e.preventDefault();
         wsClient.send({ type: 'ready_wave' });
@@ -197,21 +161,18 @@ export default function App() {
         return;
       }
 
-      // G: Quick send +50G in Co-op
       if (e.code === 'KeyG' && !st.isSolo) {
         wsClient.send({ type: 'send_gold', amount: 50 });
         return;
       }
 
-      // Space: Cast Ultimate or instantly trigger Sync Ultimate!
       if (e.code === 'Space') {
         e.preventDefault();
         if (st.syncWin) {
           const kind = st.syncWin.ultKind === 'carrot_rain' ? 'unicorn_storm' : 'carrot_rain';
           wsClient.send({ type: 'cast_ultimate', kind, gx: st.syncWin.gx, gz: st.syncWin.gz });
         } else if (st.isSolo) {
-          const me = st.players[0];
-          const kind = (me?.ultCd1 ?? 0) <= 0 ? 'carrot_rain' : 'unicorn_storm';
+          const kind = st.myUltCd1Sec <= 0 ? 'carrot_rain' : 'unicorn_storm';
           st.startUltMode(kind);
         } else {
           st.startUltMode(st.you === 1 ? 'carrot_rain' : 'unicorn_storm');
@@ -219,7 +180,6 @@ export default function App() {
         return;
       }
 
-      // Selected tower shortcuts: U / Q / E / R / X / Backspace
       if (st.selectedSlot !== null) {
         const tower = st.towers.find((t) => t.slotIdx === st.selectedSlot);
         if (!tower) return;
@@ -249,6 +209,9 @@ export default function App() {
             const br = tower.level.endsWith('A') ? '5A' : '5B';
             wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: br });
           } else if (tier === 5) {
+            const br = tower.level.endsWith('A') ? '6A' : '6B';
+            wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: br });
+          } else if (tier === 6) {
             wsClient.send({ type: 'tower_upgrade', slotIdx: tower.slotIdx, targetLevel: 'overclock' });
           }
           return;

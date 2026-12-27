@@ -3,22 +3,22 @@ import type { TowerType } from './defs/towers.js';
 
 export const ULT_COOLDOWN_COOP = 45;
 export const ULT_COOLDOWN_SOLO = 50;
-export const ULT_RADIUS = 3.8;
-export const ULT_BASE_DMG = 320;
+export const ULT_RADIUS = 4.2;
+export const ULT_BASE_DMG = 420;
 export const SYNC_WINDOW_SEC = 4.0;
-export const SYNC_BONUS_MULT = 1.5;
+export const SYNC_BONUS_MULT = 1.6;
 export const TECH_CRIT_MULT = 1.6;
 
-function clamp05(lvl: number): number {
-  return Math.max(0, Math.min(5, Math.floor(lvl)));
+function clamp06(lvl: number): number {
+  return Math.max(0, Math.min(6, Math.floor(lvl)));
 }
 
 export function getTechPhysDmgMult(lvl: number): number {
-  return 1 + 0.1 * clamp05(lvl);
+  return 1 + 0.08 * clamp06(lvl);
 }
 
 export function getTechPhysCritChance(lvl: number): number {
-  return 0.03 * clamp05(lvl);
+  return 0.03 * clamp06(lvl);
 }
 
 export function applyCrit(
@@ -33,31 +33,31 @@ export function applyCrit(
 }
 
 export function getTechMagicDmgMult(lvl: number): number {
-  return 1 + 0.1 * clamp05(lvl);
+  return 1 + 0.08 * clamp06(lvl);
 }
 
 export function getTechMagicPen(lvl: number): number {
-  return 0.05 * clamp05(lvl);
+  return 0.05 * clamp06(lvl);
 }
 
 export function getTechMeleeHpMult(lvl: number): number {
-  return 1 + 0.15 * clamp05(lvl);
+  return 1 + 0.14 * clamp06(lvl);
 }
 
 export function getTechMeleeArmorBonus(lvl: number): number {
-  return 10 * clamp05(lvl);
+  return 10 * clamp06(lvl);
 }
 
 export function getTechMeleeRespawnMult(lvl: number): number {
-  return 1 - 0.08 * clamp05(lvl);
+  return 1 - 0.07 * clamp06(lvl);
 }
 
 export function getTechUltCdMult(lvl: number): number {
-  return 1 - 0.08 * clamp05(lvl);
+  return 1 - 0.07 * clamp06(lvl);
 }
 
 export function getTechUltDmgMult(lvl: number): number {
-  return 1 + 0.15 * clamp05(lvl);
+  return 1 + 0.14 * clamp06(lvl);
 }
 
 export function calcPhysicalDamage(raw: number, armor: number, armorShred = 0): number {
@@ -106,7 +106,7 @@ export const SYNERGY_DEFS: Record<SynergyId, SynergyDef> = {
     id: 'triumph',
     name: 'Khúc Khải Hoàn',
     color: '#facc15',
-    desc: 'Voi Kèn tăng mạnh tốc đánh đồng đội (+25%/+35%/+45%) & mỗi đòn thứ 5 gây thêm 15% ST Chuẩn.',
+    desc: 'Voi Kèn tăng mạnh tốc đánh đồng đội (+25%/+35%/+45%) & mỗi đòn thứ 5 gây thêm 15%–26% ST Chuẩn.',
   },
 };
 

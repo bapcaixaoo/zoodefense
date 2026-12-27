@@ -54,7 +54,7 @@ interface GameStoreState {
   isSolo: boolean;
   phase: RoomPhase;
   wave: number;
-  prepLeft: number;
+  prepLeftSec: number;
   speed: 1 | 2;
   gateHp: number;
   maxGateHp: number;
@@ -63,7 +63,21 @@ interface GameStoreState {
   gateRepairCount: number;
   endlessMode: boolean;
   bounty: WaveBountyState | null;
+
+  // Flat primitive player selectors to prevent 10Hz React tree re-renders!
+  myGold: number;
+  allyGold: number;
+  allySlot: 1 | 2;
+  myReadyWave: boolean;
+  allyReadyWave: boolean;
+  myUltCd1Sec: number;
+  myUltCd2Sec: number;
+  myTechPhys: number;
+  myTechMagic: number;
+  myTechMelee: number;
+  myTechUlt: number;
   players: PlayerInfo[];
+
   towers: TowerNetState[];
   synergies: SynergyLink[];
   boss: BossBarState | null;
@@ -72,7 +86,6 @@ interface GameStoreState {
 
   // UI Selection & Modes
   selectedSlot: number | null;
-  hoveredSlot: number | null;
   pendingBuildType: TowerType | null;
   pendingUltKind: UltKind | null;
   pendingPingKind: PingKind | null;
@@ -124,7 +137,6 @@ interface GameStoreState {
   setTowers: (towers: TowerNetState[], synergies: SynergyLink[]) => void;
   setGameOver: (data: GameOverData | null) => void;
   selectSlot: (slotIdx: number | null) => void;
-  setHoveredSlot: (slotIdx: number | null) => void;
   startBuildMode: (type: TowerType) => void;
   startRallyMode: () => void;
   startUltMode: (kind: UltKind) => void;
@@ -152,7 +164,7 @@ export const useGameStore = create<GameStoreState>((set) => ({
   isSolo: false,
   phase: 'lobby',
   wave: 0,
-  prepLeft: 12,
+  prepLeftSec: 12,
   speed: 1,
   gateHp: 20,
   maxGateHp: 20,
@@ -161,7 +173,20 @@ export const useGameStore = create<GameStoreState>((set) => ({
   gateRepairCount: 0,
   endlessMode: false,
   bounty: null,
+
+  myGold: 250,
+  allyGold: 250,
+  allySlot: 2,
+  myReadyWave: false,
+  allyReadyWave: false,
+  myUltCd1Sec: 0,
+  myUltCd2Sec: 0,
+  myTechPhys: 0,
+  myTechMagic: 0,
+  myTechMelee: 0,
+  myTechUlt: 0,
   players: [],
+
   towers: [],
   synergies: [],
   boss: null,
@@ -169,7 +194,6 @@ export const useGameStore = create<GameStoreState>((set) => ({
   gameOver: null,
 
   selectedSlot: null,
-  hoveredSlot: null,
   pendingBuildType: null,
   pendingUltKind: null,
   pendingPingKind: null,
@@ -192,21 +216,109 @@ export const useGameStore = create<GameStoreState>((set) => ({
 
   setConnected: (connected) => set({ connected }),
   setPlayerName: (playerName) => set({ playerName }),
-  setRoomJoined: (data) =>
+  setRoomJoined: (data) => {
+    const me = data.players[data.you - 1];
+    const ally = data.players[data.you === 1 ? 1 : 0];
     set({
       roomId: data.roomId,
       you: data.you,
+      allySlot: data.you === 1 ? 2 : 1,
       isSolo: data.isSolo,
       phase: data.phase,
       players: data.players,
+      myGold: me?.gold ?? 250,
+      allyGold: ally?.gold ?? 250,
+      myTechPhys: me?.tech?.phys ?? 0,
+      myTechMagic: me?.tech?.magic ?? 0,
+      myTechMelee: me?.tech?.melee ?? 0,
+      myTechUlt: me?.tech?.ult ?? 0,
       gameOver: null,
+    });
+  },
+
+  /**
+   * Smart equality-gated snapshot update:
+   * React ONLY re-renders narrow leaf components when displayed values actually change!
+   */
+  applyHudSnap: (data) =>
+    set((s) => {
+      const me = data.players[s.you - 1];
+      const ally = data.players[s.you === 1 ? 1 : 0];
+      const prepLeftSec = Math.ceil(data.prepLeft);
+      const myGold = me?.gold ?? 0;
+      const allyGold = ally?.gold ?? 0;
+      const myReadyWave = !!me?.readyWave;
+      const allyReadyWave = !!ally?.readyWave;
+      const myUltCd1Sec = Math.ceil(me?.ultCd1 ?? 0);
+      const myUltCd2Sec = Math.ceil(me?.ultCd2 ?? 0);
+      const myTechPhys = me?.tech?.phys ?? 0;
+      const myTechMagic = me?.tech?.magic ?? 0;
+      const myTechMelee = me?.tech?.melee ?? 0;
+      const myTechUlt = me?.tech?.ult ?? 0;
+
+      const bossChanged =
+        (s.boss === null) !== (data.boss === null) ||
+        (s.boss !== null &&
+          data.boss !== null &&
+          (s.boss.id !== data.boss.id ||
+            s.boss.hp !== data.boss.hp ||
+            s.boss.shieldPhys !== data.boss.shieldPhys ||
+            s.boss.shieldMagic !== data.boss.shieldMagic ||
+            s.boss.phaseLabel !== data.boss.phaseLabel));
+
+      const syncChanged =
+        (s.syncWin === null) !== (data.syncWin === null) ||
+        (s.syncWin !== null &&
+          data.syncWin !== null &&
+          (s.syncWin.ultKind !== data.syncWin.ultKind ||
+            Math.ceil(s.syncWin.timeLeft * 2) !== Math.ceil(data.syncWin.timeLeft * 2)));
+
+      const bountyChanged =
+        (s.bounty === null) !== (data.bounty === null) ||
+        (s.bounty !== null &&
+          data.bounty !== null &&
+          (s.bounty.wave !== data.bounty.wave ||
+            s.bounty.status !== data.bounty.status ||
+            Math.ceil(s.bounty.elapsedSec ?? 0) !== Math.ceil(data.bounty.elapsedSec ?? 0)));
+
+      const patch: Partial<GameStoreState> = {};
+      let changed = false;
+
+      if (s.phase !== data.phase) { patch.phase = data.phase; changed = true; }
+      if (s.isSolo !== data.isSolo) { patch.isSolo = data.isSolo; changed = true; }
+      if (s.wave !== data.wave) { patch.wave = data.wave; changed = true; }
+      if (s.prepLeftSec !== prepLeftSec) { patch.prepLeftSec = prepLeftSec; changed = true; }
+      if (s.speed !== data.speed) { patch.speed = data.speed; changed = true; }
+      if (s.gateHp !== data.gateHp) { patch.gateHp = data.gateHp; changed = true; }
+      if (s.maxGateHp !== data.maxGateHp) { patch.maxGateHp = data.maxGateHp; changed = true; }
+      if (s.gateShields !== data.gateShields) { patch.gateShields = data.gateShields; changed = true; }
+      if (s.maxGateShields !== data.maxGateShields) { patch.maxGateShields = data.maxGateShields; changed = true; }
+      if (s.gateRepairCount !== data.gateRepairCount) { patch.gateRepairCount = data.gateRepairCount; changed = true; }
+      if (s.endlessMode !== data.endlessMode) { patch.endlessMode = data.endlessMode; changed = true; }
+      if (s.myGold !== myGold) { patch.myGold = myGold; changed = true; }
+      if (s.allyGold !== allyGold) { patch.allyGold = allyGold; changed = true; }
+      if (s.myReadyWave !== myReadyWave) { patch.myReadyWave = myReadyWave; changed = true; }
+      if (s.allyReadyWave !== allyReadyWave) { patch.allyReadyWave = allyReadyWave; changed = true; }
+      if (s.myUltCd1Sec !== myUltCd1Sec) { patch.myUltCd1Sec = myUltCd1Sec; changed = true; }
+      if (s.myUltCd2Sec !== myUltCd2Sec) { patch.myUltCd2Sec = myUltCd2Sec; changed = true; }
+      if (s.myTechPhys !== myTechPhys) { patch.myTechPhys = myTechPhys; changed = true; }
+      if (s.myTechMagic !== myTechMagic) { patch.myTechMagic = myTechMagic; changed = true; }
+      if (s.myTechMelee !== myTechMelee) { patch.myTechMelee = myTechMelee; changed = true; }
+      if (s.myTechUlt !== myTechUlt) { patch.myTechUlt = myTechUlt; changed = true; }
+      if (bossChanged) { patch.boss = data.boss; changed = true; }
+      if (syncChanged) { patch.syncWin = data.syncWin; changed = true; }
+      if (bountyChanged) { patch.bounty = data.bounty; changed = true; }
+      if (changed) {
+        patch.players = data.players;
+        return patch;
+      }
+      return s;
     }),
-  applyHudSnap: (data) => set(data),
+
   setTowers: (towers, synergies) => set({ towers, synergies }),
   setGameOver: (gameOver) => set({ gameOver }),
   selectSlot: (selectedSlot) =>
     set({ selectedSlot, mode: 'idle', pendingBuildType: null, pendingUltKind: null, pendingPingKind: null }),
-  setHoveredSlot: (hoveredSlot) => set({ hoveredSlot }),
   startBuildMode: (type) =>
     set({ mode: 'build', pendingBuildType: type, pendingUltKind: null, pendingPingKind: null }),
   startRallyMode: () =>
@@ -282,7 +394,6 @@ export const useGameStore = create<GameStoreState>((set) => ({
       endlessMode: false,
       gameOver: null,
       selectedSlot: null,
-      hoveredSlot: null,
       showTechPanel: false,
       mode: 'idle',
     }),
